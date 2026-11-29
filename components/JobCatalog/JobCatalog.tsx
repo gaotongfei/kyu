@@ -80,6 +80,7 @@ const statusLabels: Record<RunReport['status'], string> = {
   failed: 'Refresh failed',
   running: 'Refreshing',
   interrupted: 'Refresh interrupted',
+  skipped: 'Refresh skipped',
 };
 
 const statusPaths: Record<CollectionStatus, string> = {
@@ -143,6 +144,7 @@ function CollectionReport({ report }: { report: RunReport | null }) {
           </span>
         </summary>
         <div className={classes.reportDetails}>
+          {report.message && <p className={classes.sourceMessage}>{report.message}</p>}
           <ul className={classes.sourceReports}>
             {report.sources.map((source) => (
               <li key={`${source.provider}:${source.source}`}>
@@ -186,6 +188,14 @@ function CollectionReport({ report }: { report: RunReport | null }) {
             </dl>
           )}
           <dl className={classes.runDates}>
+            {report.requests && (
+              <div>
+                <dt>Requests</dt>
+                <dd>
+                  {report.requests.attempted} / {report.requests.limit}
+                </dd>
+              </div>
+            )}
             <div>
               <dt>Started</dt>
               <dd>

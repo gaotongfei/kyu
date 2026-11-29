@@ -135,6 +135,20 @@ function openDetails(container: HTMLElement): HTMLElement {
 }
 
 describe('JobCatalog', () => {
+  it('reports an empty enabled selection without fabricating provider attempts', () => {
+    const lastRun: RunReport = {
+      ...fixtureReport(),
+      status: 'skipped',
+      sources: [],
+      message: 'No enabled companies',
+      requests: { attempted: 0, limit: 50 },
+    };
+    render(<JobCatalog result={fixtureCatalog({ lastRun })} />);
+    expect(screen.getByText('Refresh skipped')).toBeInTheDocument();
+    expect(screen.getByText('No enabled companies')).toBeInTheDocument();
+    expect(screen.getByText('0 / 50')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Hirebase usage')).not.toBeInTheDocument();
+  });
   it('shows honest loading text without fabricated jobs or skeletons', () => {
     const { container } = render(<Loading />);
     expect(screen.getByRole('status')).toHaveTextContent(
@@ -150,7 +164,11 @@ describe('JobCatalog', () => {
     expect(screen.queryByText('Your next move.')).not.toBeInTheDocument();
     expect(screen.queryByText('Private instance · Read-only catalog')).not.toBeInTheDocument();
     const navigation = screen.getByRole('navigation', { name: 'Main navigation' });
-    expect(within(navigation).getAllByRole('link')).toHaveLength(2);
+    expect(within(navigation).getAllByRole('link')).toHaveLength(3);
+    expect(within(navigation).getByRole('link', { name: 'Companies' })).toHaveAttribute(
+      'href',
+      '/companies'
+    );
     expect(within(navigation).getByRole('link', { name: 'Discover' })).toHaveAttribute(
       'aria-current',
       'page'

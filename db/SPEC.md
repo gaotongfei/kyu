@@ -4,29 +4,30 @@ type: module-design
 status: draft
 title: PostgreSQL runtime and schema boundary
 parent: kyu-architecture
+references: [kyu-companies, kyu-collection]
 ---
 
 ## Runtime boundary
 
 PostgreSQL is accessed through Drizzle and postgres-js. The Next adapter exposes lazy `getDb()`: importing it creates no client and needs no configuration; first use validates `DATABASE_URL`, creates/caches the module's database and reuses the development pool across reloads. The `server-only` guard remains. Trusted standalone server programs can explicitly create/close a pool through the shared core. Browser code must not import either database implementation; Next callers use the guarded adapter.
 
-The core does not load environment files or connect merely because it is imported. Entry points own configuration and connection lifetime. This lets CLI help and production builds work without connecting to PostgreSQL while preserving the web protection.
+The core does not load environment files or connect merely because it is imported. Standalone worker and purge entry points own configuration and connection lifetime, while Next uses its guarded adapter. Production builds and administrative help require no database connection. pg-boss uses its own pool/schema lifecycle in the separate worker, never in browser or catalog requests.
 
 ## Schema and migration ownership
 
-`db/schema.ts` and generated `db/migrations/` are authoritative. Collection owns only the `collection_*` tables: normalized source records and observation/lifecycle state; board outcomes; run/configuration snapshots; conservative monthly usage/reservation audit; and content-free deletion suppressions. Matching and lifecycle decisions belong to `kyu-collection`, not generic database helpers.
+`db/schema.ts` and generated `db/migrations/` own application schema. `kyu-companies` owns authoritative employer permission/metadata and saved filters; `kyu-collection` owns normalized source observations, board outcomes, run snapshots, persistent attempt/cooldown state, retained usage audit and content-free suppressions. Historical board/run JSON is not an enablement source. Matching, pacing and lifecycle decisions belong to those modules, not generic database helpers. pg-boss owns its separate queue schema and versioning; those tables are not added to Drizzle snapshots.
 
 Provider identity is unique within its source scope. Quota amounts are database-constrained to the local free ceiling, and reservations reference their runs. API keys are never stored: accounting uses a one-way key fingerprint. Configuration/report snapshots project allowed fields rather than passing arbitrary objects or provider responses into JSON columns.
 
-The editor owns the `resumes` table and its published `0000_resume_documents` migration; collection adds its six tables without altering that migration, snapshot or resume data. No profile, authentication or MCP tables are part of collection.
+The editor owns `resumes` and its published `0000_resume_documents` migration. The collection baseline preserves that SQL and snapshot byte-for-byte; no profile, authentication or MCP application tables are introduced.
 
 ## Migration history across branches
 
 Drizzle configuration uses `migrations.prefix: 'timestamp'` for new SQL and snapshot filenames. Existing applied migrations retain their names and contents. Timestamp filenames reduce numeric collisions, but the shared journal and snapshot parent IDs still require reconciliation; two branches can also generate within the same second. Unique filenames are not independent migration histories.
 
-Rebase onto current main before generating a feature's final, unapplied migration. Rebuild only pending feature artifacts against the combined schema, preserving main's history and chronological journal order, rather than hand-merging competing snapshot children or appending older applied timestamps. Keep divergent development branches on separate databases. `drizzle-kit check`, a no-drift generation check and both isolated database gates verify the result.
+The current development history intentionally consolidates the discarded collector/directory migrations into one fresh collection baseline, under explicit user approval to rebuild development databases. A database that applied discarded collection history requires an explicitly targeted reset/rebuild; applying this baseline on top is not an incremental upgrade. No shared/other-workspace database is reset automatically. Retained data must be backed up before any destructive reset.
 
-The forward path from an editor-only database is additive: apply the collection migration and preserve every resume field/version/timestamp. A code rollback can leave collection tables intact because the editor does not depend on them; dropping tables or rewriting migration history is a separate destructive operation, never an implicit rebase step. Databases that applied older unpublished branch migrations need explicit operator reconciliation.
+An editor-only database can apply the collection baseline additively while preserving resume fields, versions and timestamps. Code rollback can leave collection tables because the editor does not depend on them. Future migration work normally preserves applied history: rebase, regenerate only pending artifacts against the combined schema, and retain chronological journal/snapshot ancestry rather than hand-merging divergent children. Another history rewrite/reset requires an explicit development decision, not an implicit rebase action. Keep divergent workspaces on separate databases. Drizzle validation/no-drift and isolated fresh/idempotent migration gates verify this boundary.
 
 ## Isolation proof
 

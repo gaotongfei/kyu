@@ -3,7 +3,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boardKey, boardUrl, loadConfig, parseConfig } from './config';
+import { boardKey, boardUrl, loadSeedConfig, parseConfig } from './config';
 import type { Board, BoardProvider, SavedSearch } from './types';
 
 const candidate: Board = {
@@ -31,12 +31,8 @@ const search: SavedSearch = {
   allowUnknownWorkArrangement: false,
 };
 
-function parse(employers: unknown = [candidate], searches: unknown = [search], local?: unknown) {
-  return parseConfig(
-    JSON.stringify(employers),
-    JSON.stringify(searches),
-    local === undefined ? undefined : JSON.stringify(local)
-  );
+function parse(employers: unknown = [candidate], searches: unknown = [search]) {
+  return parseConfig(JSON.stringify(employers), JSON.stringify(searches));
 }
 
 it('builds canonical keys and URLs from validated provider/slug only', () => {
@@ -120,39 +116,17 @@ it('rejects duplicate raw JSON keys, including escaped keys and nested metadata'
     parseConfig(json.replace('"license":"CC BY 4.0"', '"license":null,"license":"CC BY 4.0"'), '[]')
   ).toThrow('duplicate JSON');
   expect(() => parseConfig('[]', '[{"id":"one","\\u0069d":"two"}]')).toThrow('duplicate JSON');
-  expect(() => parseConfig('[]', '[]', '{"enabledBoards":[],"enabledBoards":[]}')).toThrow(
-    'duplicate JSON'
-  );
 });
 
-it('keeps candidates disabled and enables only the exact local subset', () => {
+it('keeps every seed candidate disabled and rejects enablement from a seed', () => {
   const other = { ...candidate, slug: 'other', boardUrl: boardUrl('ashby', 'other') };
-  expect(parse([candidate, other]).boards.every((board) => !board.enabled)).toBe(true);
-  const config = parse([candidate, other], [search], { enabledBoards: ['ashby:other'] });
-  expect(config.boards).toEqual([candidate, { ...other, enabled: true }]);
-  expect(config.searches).toEqual([search]);
-  expect(parse([candidate], [search], { enabledBoards: [] }).boards[0].enabled).toBe(false);
+  expect(parse([candidate, other]).boards).toEqual([candidate, other]);
+  expect(parse().searches).toEqual([search]);
   expect(() => parse([{ ...candidate, enabled: true }])).toThrow('candidates must be disabled');
 });
 
-it.each([
-  { enabledBoards: ['ashby:missing'] },
-  { enabledBoards: ['lever:example'] },
-  { enabledBoards: ['ashby:example', 'ashby:example'] },
-  { enabledBoards: ['ASHBY:example'] },
-  { enabledBoards: ['https://jobs.ashbyhq.com/example'] },
-  { enabledBoards: [null] },
-  { enabledBoards: 'ashby:example' },
-  { enabledBoards: null },
-  { searches: [] },
-  { enabledBoards: [], unknown: true },
-  null,
-])('rejects invalid/duplicate/unknown local selections %p', (local) => {
-  expect(() => parse([candidate], [search], local)).toThrow();
-});
-
-it('fully replaces local searches and preserves every search field', () => {
-  const override = {
+it('preserves every validated filter field', () => {
+  const configured = {
     ...search,
     id: 'my-ai-search',
     enabled: true,
@@ -163,14 +137,12 @@ it('fully replaces local searches and preserves every search field', () => {
     workArrangements: ['remote', 'hybrid'],
     allowUnknownWorkArrangement: true,
   };
-  expect(
-    parse([candidate], [search], { enabledBoards: [], searches: [override] }).searches
-  ).toEqual([{ ...override, countries: ['US', 'CA'] }]);
-  expect(parse([candidate], [search], { enabledBoards: [], searches: [] }).searches).toEqual([]);
-  expect(() => parse([candidate], [search], { enabledBoards: [], searches: null })).toThrow();
-  expect(() =>
-    parse([candidate], [search], { enabledBoards: [], searches: [override, override] })
-  ).toThrow('duplicate');
+  expect(parse([candidate], [configured]).searches).toEqual([
+    { ...configured, countries: ['US', 'CA'] },
+  ]);
+  expect(parse([candidate], []).searches).toEqual([]);
+  expect(() => parse([candidate], null)).toThrow();
+  expect(() => parse([candidate], [configured, configured])).toThrow('duplicate');
 });
 
 it('defaults only the optional work-style group and preserves explicit unrestricted geography', () => {
@@ -283,7 +255,7 @@ it('bounds file size, nesting, record counts and top-level shapes', () => {
   expect(() => parseConfig('[]', '[{"__proto__":{}}]')).toThrow('unexpected field');
 });
 
-describe('fixture-only file loading', () => {
+describe('offline migration seed loading', () => {
   let root: string;
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'kyu-config-'));
@@ -293,30 +265,36 @@ describe('fixture-only file loading', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it('reads defaults and optionally the project-root local override', () => {
-    expect(loadConfig(root)).toEqual(parse());
+  it('reads only seed inputs and ignores valid, malformed and unreadable legacy local files', () => {
+    expect(loadSeedConfig(root)).toEqual(parse());
     writeFileSync(
       join(root, 'collector.local.json'),
       JSON.stringify({ enabledBoards: ['ashby:example'], searches: [{ ...search, enabled: true }] })
     );
-    expect(loadConfig(root).boards[0].enabled).toBe(true);
-    expect(loadConfig(root).searches[0].enabled).toBe(true);
-  });
-
-  it('fails closed on malformed/unreadable overrides and missing base files', () => {
+    expect(loadSeedConfig(root)).toEqual(parse());
     writeFileSync(join(root, 'collector.local.json'), '{');
-    expect(() => loadConfig(root)).toThrow('invalid JSON');
+    expect(loadSeedConfig(root)).toEqual(parse());
     rmSync(join(root, 'collector.local.json'));
     mkdirSync(join(root, 'collector.local.json'));
-    expect(() => loadConfig(root)).toThrow();
-    rmSync(join(root, 'collector.local.json'), { recursive: true });
-    rmSync(join(root, 'collector', 'searches.json'));
-    expect(() => loadConfig(root)).toThrow();
+    expect(loadSeedConfig(root)).toEqual(parse());
   });
 
-  it('bounds file size before reading JSON', () => {
-    writeFileSync(join(root, 'collector.local.json'), ' '.repeat(1024 * 1024 + 1));
-    expect(() => loadConfig(root)).toThrow('1 MiB');
+  it('fails closed on malformed/unreadable or missing seed inputs', () => {
+    const employers = join(root, 'collector', 'employers.json');
+    writeFileSync(employers, '{');
+    expect(() => loadSeedConfig(root)).toThrow('invalid JSON');
+    rmSync(employers);
+    mkdirSync(employers);
+    expect(() => loadSeedConfig(root)).toThrow();
+    rmSync(employers, { recursive: true });
+    writeFileSync(employers, JSON.stringify([candidate]));
+    rmSync(join(root, 'collector', 'searches.json'));
+    expect(() => loadSeedConfig(root)).toThrow();
+  });
+
+  it('bounds seed file size before reading JSON', () => {
+    writeFileSync(join(root, 'collector', 'employers.json'), ' '.repeat(1024 * 1024 + 1));
+    expect(() => loadSeedConfig(root)).toThrow('1 MiB');
   });
 });
 

@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import { loadConfig } from './config';
+import { loadSeedConfig } from './config';
 import { ProviderHttp } from './http';
 import { runCollection } from './run';
 import type { CollectionStore } from './store-contract';
@@ -17,20 +17,37 @@ const search: SavedSearch = {
   allowUnknownWorkArrangement: false,
 };
 function fixtureConfig(): CollectionConfig {
-  const config = loadConfig();
+  const config = loadSeedConfig();
   return {
     boards: [
       config.boards.find((board) => board.provider === 'ashby')!,
       config.boards.find((board) => board.provider === 'greenhouse')!,
     ].map((board) => ({ ...board, enabled: true })),
-    searches: [search],
+    searches: [{ ...search }],
   };
 }
-function fixtureStore() {
+function fixtureStore(config = fixtureConfig()) {
   const release = jest.fn(async () => {});
   const store: jest.Mocked<CollectionStore> = {
     acquireLock: jest.fn(async () => release),
     assertLock: jest.fn(async () => {}),
+    loadConfig: jest.fn(async () => config),
+    isBoardEnabled: jest.fn<
+      ReturnType<CollectionStore['isBoardEnabled']>,
+      Parameters<CollectionStore['isBoardEnabled']>
+    >(async () => true),
+    noteBoardAttempt: jest.fn<
+      ReturnType<CollectionStore['noteBoardAttempt']>,
+      Parameters<CollectionStore['noteBoardAttempt']>
+    >(async (source) => store.isBoardEnabled(source)),
+    providerAvailableAt: jest.fn<
+      ReturnType<CollectionStore['providerAvailableAt']>,
+      Parameters<CollectionStore['providerAvailableAt']>
+    >(async () => null),
+    deferProvider: jest.fn<
+      ReturnType<CollectionStore['deferProvider']>,
+      Parameters<CollectionStore['deferProvider']>
+    >(async () => {}),
     startRun: jest.fn<
       ReturnType<CollectionStore['startRun']>,
       Parameters<CollectionStore['startRun']>
@@ -45,7 +62,12 @@ function fixtureStore() {
     persistSource: jest.fn<
       ReturnType<CollectionStore['persistSource']>,
       Parameters<CollectionStore['persistSource']>
-    >(async (jobs) => ({ retained: jobs.length, deactivated: 0 })),
+    >(async (jobs, options) => ({
+      retained: jobs.length,
+      deactivated: 0,
+      complete: options.complete,
+    })),
+
     noteBoard: jest.fn<
       ReturnType<CollectionStore['noteBoard']>,
       Parameters<CollectionStore['noteBoard']>
@@ -61,7 +83,18 @@ function fixtureStore() {
       async () => {}
     ),
   };
-  return { store, release };
+  return { store, release, config };
+}
+function http(fetcher: typeof fetch, onSleep?: () => void) {
+  let clock = 0;
+  return new ProviderHttp({
+    fetch: fetcher,
+    sleep: async (ms) => {
+      clock += ms;
+      onSleep?.();
+    },
+    now: () => clock,
+  });
 }
 const ashby = {
   apiVersion: '1',
@@ -76,8 +109,16 @@ const ashby = {
     },
   ],
 };
+const greenhouse = {
+  jobs: [1, 2].map((id) => ({
+    id,
+    title: 'Software Engineer',
+    location: { name: 'Toronto, Canada' },
+  })),
+  meta: { total: 2 },
+};
 
-test('retains independent successes and reports failed/unconfigured sources without leaking secrets', async () => {
+test('retains independent successes and reports failures without leaking secrets', async () => {
   const { store, release } = fixtureStore();
   const fetcher = jest.fn(async (url) => {
     if (String(url).includes('ashbyhq')) {
@@ -85,12 +126,10 @@ test('retains independent successes and reports failed/unconfigured sources with
     }
     throw new Error('provider error with a secret');
   });
-  const report = await runCollection(store, fixtureConfig(), {
-    hirebaseBudget: 2,
-    http: new ProviderHttp({ fetch: fetcher, sleep: async () => {} }),
-  });
+  const report = await runCollection(store, { http: http(fetcher) });
   expect(report.status).toBe('partial');
-  expect(report.sources.map((source) => source.status)).toEqual(['success', 'failed', 'skipped']);
+  expect(report.sources.map((source) => source.status)).toEqual(['success', 'failed']);
+  expect(report.requests).toEqual({ attempted: 4, limit: 50 });
   expect(store.persistSource).toHaveBeenCalledTimes(1);
   expect(store.noteBoard).toHaveBeenLastCalledWith(
     expect.any(Object),
@@ -98,108 +137,209 @@ test('retains independent successes and reports failed/unconfigured sources with
     expect.any(Date)
   );
   expect(JSON.stringify(report)).not.toContain('secret');
+  expect(store.ledger).not.toHaveBeenCalled();
   expect(release).toHaveBeenCalledTimes(1);
 });
 
-test('no enabled searches is an explicit failure without provider requests', async () => {
-  const { store, release } = fixtureStore();
-  const fetcher = jest.fn();
-  const config = fixtureConfig();
-  config.searches = [];
-  const report = await runCollection(store, config, {
-    hirebaseBudget: 2,
-    http: new ProviderHttp({ fetch: fetcher }),
-  });
-  expect(report.status).toBe('failed');
-  expect(report.sources[0].message).toContain('No enabled saved searches');
-  expect(fetcher).not.toHaveBeenCalled();
-  expect(store.prune).toHaveBeenCalledWith([]);
-  expect(release).toHaveBeenCalled();
-});
-
-test('zero budget is intentional board-only collection, never Hirebase work', async () => {
-  const { store } = fixtureStore();
-  const config = fixtureConfig();
-  config.boards = config.boards.slice(0, 1);
-  const fetcher = jest.fn(async () => new Response(JSON.stringify(ashby)));
-  const report = await runCollection(store, config, {
-    hirebaseBudget: 0,
-    hirebaseKey: 'never-used',
-    http: new ProviderHttp({ fetch: fetcher }),
-  });
-  expect(report.status).toBe('success');
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(store.ledger).not.toHaveBeenCalled();
-});
-
-test('verifies Hirebase Free allowance before search and persists only non-closing scope', async () => {
-  const { store } = fixtureStore();
-  const config = fixtureConfig();
-  config.boards = [];
-  const fetcher = jest.fn(async (url, init) => {
-    if (String(url).endsWith('/summary')) {
-      return new Response(
-        JSON.stringify({
-          billing_source: 'stripe_v2',
-          subscription_status: null,
-          plan_lookup_keys: [],
-          period_start: null,
-          period_end: null,
-          meters: [
-            {
-              event_name: 'm_jobs_api_calls',
-              included: 500,
-              used: 0,
-              remaining: 500,
-              overage_mode: 'block',
-              overage_used: 0,
-            },
-          ],
-        })
-      );
+test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
+  '%s is an explicit no-op without provider calls or catalog pruning',
+  async (scenario) => {
+    const { store, config, release } = fixtureStore();
+    if (scenario === 'no companies') {
+      config.boards = [];
     }
-    const body = JSON.parse(init!.body as string);
-    return new Response(
-      JSON.stringify({
-        jobs: [
-          {
-            _id: 'one',
-            job_title: 'Software Engineer',
-            company_name: 'Fixture',
-            locations: [{ country: 'Canada' }],
-          },
-        ],
-        page: body.page,
-        limit: body.limit,
-        total_count: 1,
-        total_pages: 1,
-      })
-    );
+    if (scenario === 'all disabled') {
+      config.boards.forEach((board) => {
+        board.enabled = false;
+      });
+    }
+    if (scenario === 'no filters') {
+      config.searches = [];
+    }
+    if (scenario === 'disabled filters') {
+      config.searches[0].enabled = false;
+    }
+    const fetcher = jest.fn();
+    const report = await runCollection(store, { http: http(fetcher) });
+    expect(report).toMatchObject({ status: 'skipped', sources: [], requests: { attempted: 0 } });
+    expect(report.message).toContain('No enabled');
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(store.prune).not.toHaveBeenCalled();
+    expect(store.persistSource).not.toHaveBeenCalled();
+    expect(store.ledger).not.toHaveBeenCalled();
+    expect(store.loadConfig).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalled();
+  }
+);
+
+test('only enabled companies receive requests; connected Hirebase credentials never trigger work', async () => {
+  const { store, config } = fixtureStore();
+  config.boards[1].enabled = false;
+  const fetcher = jest.fn(
+    async (_url: Parameters<typeof fetch>[0]) => new Response(JSON.stringify(ashby))
+  );
+  const previous = process.env.HIREBASE_API_KEY;
+  process.env.HIREBASE_API_KEY = 'never-used';
+  try {
+    const report = await runCollection(store, { http: http(fetcher) });
+    expect(report.status).toBe('success');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0][0]).toContain('api.ashbyhq.com');
+    expect(store.isBoardEnabled).toHaveBeenCalledWith('ashby:ashby');
+    expect(store.isBoardEnabled).not.toHaveBeenCalledWith(expect.stringContaining('greenhouse'));
+    expect(report.hirebase).toMatchObject({ requestedBudget: 0, returned: 0, reserved: 0 });
+    expect(store.ledger).not.toHaveBeenCalled();
+  } finally {
+    if (previous === undefined) {
+      delete process.env.HIREBASE_API_KEY;
+    } else {
+      process.env.HIREBASE_API_KEY = previous;
+    }
+  }
+});
+
+test('database disablement overrides a previously loaded enabled snapshot', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(0, 1);
+  store.isBoardEnabled.mockResolvedValue(false);
+  const fetcher = jest.fn();
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(store.persistSource).not.toHaveBeenCalled();
+  expect(report.sources[0]).toMatchObject({ status: 'skipped', complete: false });
+});
+
+test('rechecks permission after retry waits, preventing calls after disablement', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(0, 1);
+  let enabled = true;
+  store.isBoardEnabled.mockImplementation(async () => enabled);
+  const fetcher = jest.fn(async () => new Response('{}', { status: 503 }));
+  await runCollection(store, {
+    http: http(fetcher, () => {
+      enabled = false;
+    }),
   });
-  const report = await runCollection(store, config, {
-    hirebaseBudget: 1,
-    hirebaseKey: 'server-only-key',
-    http: new ProviderHttp({ fetch: fetcher }),
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(store.persistSource).not.toHaveBeenCalled();
+});
+
+test('disablement between list and pay detail prevents detail requests and cannot close jobs', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(1);
+  let enabled = true;
+  store.isBoardEnabled.mockImplementation(async () => enabled);
+  const fetcher = jest.fn(async () => new Response(JSON.stringify(greenhouse)));
+  const report = await runCollection(store, {
+    http: http(fetcher, () => {
+      enabled = false;
+    }),
   });
-  expect(report.status).toBe('success');
-  expect(report.hirebase).toMatchObject({ returned: 1, reserved: 1, uncertain: 0 });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(store.persistSource).toHaveBeenCalledWith(
+    expect.arrayContaining([expect.objectContaining({ detailsComplete: false })]),
+    expect.objectContaining({ source: expect.stringContaining('greenhouse:'), complete: false })
+  );
+  expect(report.sources[0]).toMatchObject({ status: 'partial', complete: false, deactivated: 0 });
+});
+
+test('disablement during an in-flight list also prevents closure', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(0, 1);
+  let enabled = true;
+  store.isBoardEnabled.mockImplementation(async () => enabled);
+  const fetcher = jest.fn(async () => {
+    enabled = false;
+    return new Response(JSON.stringify(ashby));
+  });
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).toHaveBeenCalledTimes(1);
   expect(store.persistSource).toHaveBeenCalledWith(
     expect.any(Array),
-    expect.objectContaining({ source: 'hirebase', complete: false })
+    expect.objectContaining({ complete: false })
   );
-  expect(store.ledger.mock.calls[0][0]).toMatch(/^[a-f0-9]{64}$/);
-  expect(JSON.stringify(report)).not.toContain('server-only-key');
+  expect(report.sources[0].complete).toBe(false);
 });
 
-test('rejects invalid budgets or overlapping collectors before side effects', async () => {
-  const { store } = fixtureStore();
-  await expect(runCollection(store, fixtureConfig(), { hirebaseBudget: 501 })).rejects.toThrow(
-    'budget'
+test('enforces the hard invocation cap and reports unattempted enabled sources', async () => {
+  const { store, config } = fixtureStore();
+  const template = config.boards[0];
+  config.boards = Array.from({ length: 60 }, (_, i) => ({
+    ...template,
+    slug: `company-${i}`,
+    boardUrl: `https://jobs.ashbyhq.com/company-${i}`,
+  }));
+  const fetcher = jest.fn(async () => new Response(JSON.stringify(ashby)));
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).toHaveBeenCalledTimes(50);
+  expect(report.requests).toEqual({ attempted: 50, limit: 50 });
+  expect(report.status).toBe('partial');
+  expect(report.sources.slice(50)).toHaveLength(10);
+  expect(
+    report.sources.slice(50).every((source) => source.status === 'skipped' && !source.complete)
+  ).toBe(true);
+});
+
+test('Greenhouse details consume the same cap; unverified details make the refresh partial', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(1);
+  const jobs = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, title: 'Software Engineer' }));
+  const fetcher = jest.fn(async (url) => {
+    if (String(url).includes('?content=true')) {
+      return new Response(JSON.stringify({ jobs, meta: { total: jobs.length } }));
+    }
+    const id = Number(String(url).split('/').at(-1)!.split('?')[0]);
+    return new Response(JSON.stringify({ id, pay_input_ranges: [] }));
+  });
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).toHaveBeenCalledTimes(50);
+  expect(report.requests?.attempted).toBe(50);
+  expect(report.sources[0]).toMatchObject({ status: 'partial', complete: false });
+  const [saved, scope] = store.persistSource.mock.calls[0];
+  expect(scope.complete).toBe(false);
+  expect(saved).toHaveLength(60);
+  expect(saved.filter((job) => job.detailsComplete === false)).toHaveLength(11);
+});
+
+test('an unserviceable provider throttle blocks its other boards but not another provider', async () => {
+  const { store, config } = fixtureStore();
+  config.boards.splice(1, 0, {
+    ...config.boards[0],
+    slug: 'second',
+    boardUrl: 'https://jobs.ashbyhq.com/second',
+  });
+  const fetcher = jest.fn(async (url) =>
+    String(url).includes('ashbyhq')
+      ? new Response('{}', { status: 429, headers: { 'Retry-After': '3600' } })
+      : new Response(JSON.stringify({ jobs: [], meta: { total: 0 } }))
   );
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(report.sources.map((source) => source.status)).toEqual(['failed', 'skipped', 'success']);
+});
+
+test('persisted cooldowns skip one provider without consuming attempts or stopping another', async () => {
+  const { store } = fixtureStore();
+  store.providerAvailableAt.mockImplementation(async (provider) =>
+    provider === 'ashby' ? new Date(Date.now() + 3_600_000) : null
+  );
+  const fetcher = jest.fn(async (url) => {
+    expect(String(url)).toContain('boards-api.greenhouse.io');
+    return new Response(JSON.stringify({ jobs: [], meta: { total: 0 } }));
+  });
+  const report = await runCollection(store, { http: http(fetcher) });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(report.requests?.attempted).toBe(1);
+  expect(report.sources.map((source) => source.status)).toEqual(['skipped', 'success']);
+  expect(store.noteBoardAttempt).not.toHaveBeenCalledWith('ashby:ashby', expect.any(Date));
+});
+
+test('rejects invalid limits or overlapping collectors before side effects', async () => {
+  const { store } = fixtureStore();
+  await expect(runCollection(store, { maxBoardJobs: 2001 })).rejects.toThrow('limit');
   expect(store.acquireLock).not.toHaveBeenCalled();
   store.acquireLock.mockRejectedValue(new Error('Collector lock is busy'));
-  await expect(runCollection(store, fixtureConfig(), { hirebaseBudget: 0 })).rejects.toThrow(
-    'busy'
-  );
+  await expect(runCollection(store)).rejects.toThrow('busy');
+  expect(store.loadConfig).not.toHaveBeenCalled();
   expect(store.startRun).not.toHaveBeenCalled();
 });

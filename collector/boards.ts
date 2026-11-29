@@ -1,5 +1,5 @@
 import { boardKey, boardUrl } from './config';
-import { mapBounded, type ProviderHttp } from './http';
+import { CollectionStopped, mapBounded, type ProviderHttp } from './http';
 import { normalizeCountry } from './matching';
 import {
   record,
@@ -271,6 +271,9 @@ export async function collectBoard(
   http: ProviderHttp,
   options: { concurrency?: number; maxJobs?: number } = {}
 ): Promise<BoardResult> {
+  if (!board.enabled) {
+    throw new CollectionStopped('Company is disabled; no collection requests made');
+  }
   const source = boardKey(board);
   const canonicalUrl = boardUrl(board.provider, board.slug);
   if (board.boardUrl !== canonicalUrl) {
@@ -330,7 +333,11 @@ export async function collectBoard(
   }
   uniqueIds(items, (item) => item.id);
   let detailFailed = false;
+  let detailsStopped = false;
   const jobs = await mapBounded(items.slice(0, limit), Math.min(concurrency, 2), async (item) => {
+    if (detailsStopped) {
+      return { ...item.job, detailsComplete: false };
+    }
     try {
       const { data: response } = await http.request(`${endpoint}/${item.id}?pay_transparency=true`);
       const detail = record(response);
@@ -355,8 +362,9 @@ export async function collectBoard(
         compensation: greenhouseCompensation(detail.pay_input_ranges),
         reportedCompensation: detail.pay_input_ranges ?? null,
       };
-    } catch {
+    } catch (error) {
       detailFailed = true;
+      detailsStopped = error instanceof CollectionStopped;
       return { ...item.job, detailsComplete: false };
     }
   });

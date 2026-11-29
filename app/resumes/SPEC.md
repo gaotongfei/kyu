@@ -3,7 +3,7 @@ id: kyu-resume-editor
 type: module-design
 title: Resume editor
 status: draft
-parent: job-landing-goals
+parent: kyu-architecture
 ---
 
 # Resume editor

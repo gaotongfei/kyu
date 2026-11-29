@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import { mapBounded, ProviderHttp } from './http';
+import { COLLECTION_REQUEST_LIMIT, mapBounded, ProviderHttp } from './http';
 
 const url = 'https://api.hirebase.org/v2/jobs/search';
 const reply = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -85,6 +85,118 @@ test('lease guards run before every attempt and block further provider requests'
   });
   await expect(http.request(url)).rejects.toThrow('lease lost');
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+test('board sessions serialize and pace all requests across guarded clients', async () => {
+  let clock = 0;
+  let active = 0;
+  let maximum = 0;
+  const starts: number[] = [];
+  const fetcher = jest.fn(async () => {
+    starts.push(clock);
+    active += 1;
+    maximum = Math.max(maximum, active);
+    await Promise.resolve();
+    active -= 1;
+    return reply({});
+  });
+  const session = new ProviderHttp({
+    fetch: fetcher,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+  }).forBoards();
+  const first = session.guarded(async () => {});
+  const second = session.guarded(async () => {});
+  await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      (i % 2 ? first : second).request('https://api.ashbyhq.com/posting-api/job-board/fixture')
+    )
+  );
+  expect(maximum).toBe(1);
+  expect(starts).toEqual([0, 1000, 2000, 3000, 4000]);
+  expect(session.requestCount).toBe(5);
+  await expect(session.request(url, { method: 'POST' })).rejects.toThrow('allowlisted');
+  expect(session.requestCount).toBe(5);
+});
+
+test('the hard board-session budget includes every retry and is shared across guards', async () => {
+  let clock = 0;
+  const starts: number[] = [];
+  const fetcher = jest.fn(async () => {
+    starts.push(clock);
+    return reply({}, 503);
+  });
+  const session = new ProviderHttp({
+    fetch: fetcher,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+  }).forBoards();
+  for (let i = 0; i < 17; i += 1) {
+    await expect(
+      session.guarded(async () => {}).request('https://api.ashbyhq.com/x')
+    ).rejects.toThrow();
+  }
+  expect(fetcher).toHaveBeenCalledTimes(COLLECTION_REQUEST_LIMIT);
+  expect(session.requestCount).toBe(COLLECTION_REQUEST_LIMIT);
+  expect(starts.every((time, i) => i === 0 || time - starts[i - 1] >= 1000)).toBe(true);
+});
+
+test('checks permission after pacing and after provider Retry-After', async () => {
+  let clock = 0;
+  let enabled = true;
+  const starts: number[] = [];
+  const fetcher = jest.fn(async () => {
+    starts.push(clock);
+    return reply({}, 429, { 'Retry-After': '2' });
+  });
+  const session = new ProviderHttp({
+    fetch: fetcher,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      enabled = false;
+    },
+  })
+    .forBoards()
+    .guarded(async () => {
+      if (!enabled) {
+        throw new Error('Disabled');
+      }
+    });
+  await expect(session.request('https://api.ashbyhq.com/x')).rejects.toThrow('Disabled');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(clock).toBe(2000);
+});
+
+test('records long Retry-After cooldowns for subsequent cycles and fails closed if recording fails', async () => {
+  const clock = Date.parse('2026-11-27T12:00:00Z');
+  const deferred: Date[] = [];
+  const fetcher = jest.fn(async () => reply({}, 429, { 'Retry-After': '7200' }));
+  const session = new ProviderHttp({ fetch: fetcher, now: () => clock }).forBoards({
+    onCooldown: async (host, until) => {
+      expect(host).toBe('api.ashbyhq.com');
+      deferred.push(until);
+    },
+  });
+  await expect(session.request('https://api.ashbyhq.com/x')).rejects.toThrow('429');
+  expect(deferred[0].toISOString()).toBe('2026-11-27T14:00:00.000Z');
+  await expect(session.request('https://api.ashbyhq.com/y')).rejects.toThrow('paused');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+
+  const failed = new ProviderHttp({ fetch: fetcher, now: () => clock }).forBoards({
+    onCooldown: async () => {
+      throw new Error('secret SQL diagnostic');
+    },
+  });
+  await expect(failed.request('https://api.ashbyhq.com/x')).rejects.toThrow(
+    'cooldown could not be saved'
+  );
+  await expect(failed.request('https://api.ashbyhq.com/y')).rejects.toThrow('paused');
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 test('bounds concurrent workers while preserving order', async () => {

@@ -87,8 +87,10 @@ export interface RunReport {
   id: string;
   startedAt: string;
   finishedAt: string | null;
-  status: 'running' | 'success' | 'partial' | 'failed' | 'interrupted';
+  status: 'running' | 'success' | 'partial' | 'failed' | 'interrupted' | 'skipped';
   sources: SourceResult[];
+  message?: string;
+  requests?: { attempted: number; limit: number };
   removedOutOfScope?: number;
   hirebase: {
     requestedBudget: number;

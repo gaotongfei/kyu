@@ -1,27 +1,30 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { boardKey, loadConfig, parseConfig } from './config';
+import { loadSeedConfig, parseConfig } from './config';
 import { downloadCandidates, mergeCandidates } from './directory';
+import { directorySeedSql } from './seed';
 
 async function main(): Promise<void> {
   const [command = 'validate', ...selected] = process.argv.slice(2);
   if (command === 'validate' && !selected.length) {
-    const config = loadConfig();
+    const config = loadSeedConfig();
     process.stdout.write(
       `${JSON.stringify({
         valid: true,
         candidates: config.boards.length,
-        enabledBoards: config.boards.filter((board) => board.enabled).map(boardKey),
-        enabledSearches: config.searches
-          .filter((search) => search.enabled)
-          .map((search) => search.id),
+        savedFilters: config.searches.length,
+        purpose: 'migration seed only',
       })}\n`
     );
     return;
   }
+  if (command === 'seed-sql' && !selected.length) {
+    process.stdout.write(`${directorySeedSql(loadSeedConfig())}\n`);
+    return;
+  }
   if (command !== 'import' || !selected.length) {
     throw new Error(
-      'Usage: yarn collect:config validate | import provider:slug [provider:slug ...]'
+      'Usage: yarn collect:config validate | seed-sql | import provider:slug [provider:slug ...]'
     );
   }
   const root = process.cwd();

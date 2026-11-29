@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, gte, inArray, notInArray, sql } from 'drizzle-orm';
+import { isCompanyEnabled, loadCollectionConfig } from '../companies/repository';
 import type { Database, DatabaseClient } from '../db/core';
 import {
   collectionBoards,
+  collectionEmployers,
+  collectionProviderCooldowns,
   collectionJobs,
   collectionReservations,
   collectionRuns,
@@ -13,7 +16,14 @@ import { boardKey } from './config';
 import type { UsageLedger } from './hirebase';
 import { locationText, matchedSearchIds } from './matching';
 import type { CollectionStore } from './store-contract';
-import type { Board, CollectedJob, CollectionConfig, RunReport, SavedSearch } from './types';
+import type {
+  Board,
+  BoardProvider,
+  CollectedJob,
+  CollectionConfig,
+  RunReport,
+  SavedSearch,
+} from './types';
 
 type Transaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 const COLLECTOR_LOCK = 1264145731; // Fixed, session-scoped collector lock ("KYUC").
@@ -116,6 +126,10 @@ function reportSnapshot(report: RunReport): RunReport {
     startedAt: report.startedAt,
     finishedAt: report.finishedAt,
     status: report.status,
+    ...(report.message === undefined ? {} : { message: safeMessage(report.message) ?? undefined }),
+    ...(report.requests === undefined
+      ? {}
+      : { requests: { attempted: report.requests.attempted, limit: report.requests.limit } }),
     ...(report.removedOutOfScope === undefined
       ? {}
       : { removedOutOfScope: report.removedOutOfScope }),
@@ -241,6 +255,71 @@ export class PostgresCollectionStore implements CollectionStore {
     });
   }
 
+  async loadConfig(): Promise<CollectionConfig> {
+    await this.assertLock();
+    return safely('Database collection configuration could not be verified', () =>
+      loadCollectionConfig(this.db)
+    );
+  }
+
+  async isBoardEnabled(source: string): Promise<boolean> {
+    await this.assertLock();
+    return safely('Company enablement could not be verified', () =>
+      isCompanyEnabled(this.db, source)
+    );
+  }
+
+  async noteBoardAttempt(source: string, at: Date): Promise<boolean> {
+    requireValue(sourceProvider(source) !== 'hirebase', 'Invalid board attempt source');
+    const time = validDate(at);
+    return safely('Company attempt could not be recorded', () =>
+      this.transaction(async (tx) => {
+        const updated = await tx
+          .update(collectionEmployers)
+          .set({ lastAttemptedAt: time })
+          .where(
+            and(
+              eq(collectionEmployers.source, source),
+              eq(collectionEmployers.enabled, true),
+              eq(collectionEmployers.retired, false)
+            )
+          )
+          .returning({ source: collectionEmployers.source });
+        return updated.length === 1;
+      })
+    );
+  }
+
+  async providerAvailableAt(provider: BoardProvider): Promise<Date | null> {
+    requireValue(provider === 'ashby' || provider === 'greenhouse', 'Invalid board provider');
+    await this.assertLock();
+    return safely('Provider cooldown could not be verified', async () => {
+      const [row] = await this.db
+        .select({ blockedUntil: collectionProviderCooldowns.blockedUntil })
+        .from(collectionProviderCooldowns)
+        .where(eq(collectionProviderCooldowns.provider, provider));
+      return row?.blockedUntil ?? null;
+    });
+  }
+
+  async deferProvider(provider: BoardProvider, until: Date): Promise<void> {
+    requireValue(provider === 'ashby' || provider === 'greenhouse', 'Invalid board provider');
+    const blockedUntil = validDate(until);
+    await safely('Provider cooldown could not be saved', () =>
+      this.transaction(async (tx) => {
+        await tx
+          .insert(collectionProviderCooldowns)
+          .values({ provider, blockedUntil })
+          .onConflictDoUpdate({
+            target: collectionProviderCooldowns.provider,
+            set: {
+              blockedUntil: sql`greatest(${collectionProviderCooldowns.blockedUntil}, ${blockedUntil.toISOString()}::timestamptz)`,
+            },
+          });
+      })
+    );
+  }
+
   async startRun(report: RunReport, config: CollectionConfig): Promise<void> {
     const startedAt = validDate(report.startedAt);
     requireValue(
@@ -351,7 +430,7 @@ export class PostgresCollectionStore implements CollectionStore {
       searches: SavedSearch[];
       observedAt: Date;
     }
-  ): Promise<{ retained: number; deactivated: number }> {
+  ): Promise<{ retained: number; deactivated: number; complete: boolean }> {
     const provider = sourceProvider(options.source);
     const observedAt = validDate(options.observedAt);
     const seen = new Set<string>();
@@ -373,6 +452,16 @@ export class PostgresCollectionStore implements CollectionStore {
     return safely('Collector source could not be persisted', () =>
       this.transaction(async (tx) => {
         await lockSource(tx, options.source);
+        let complete = false;
+        if (options.complete && provider !== 'hirebase') {
+          // Closure permission and switch/retirement serialization: see collector/SPEC.md.
+          const [employer] = await tx
+            .select({ enabled: collectionEmployers.enabled, retired: collectionEmployers.retired })
+            .from(collectionEmployers)
+            .where(eq(collectionEmployers.source, options.source))
+            .for('update');
+          complete = employer?.enabled === true && employer.retired === false;
+        }
         const existing = await tx
           .select({ sourceJobId: collectionJobs.sourceJobId, payload: collectionJobs.payload })
           .from(collectionJobs)
@@ -427,7 +516,7 @@ export class PostgresCollectionStore implements CollectionStore {
           retained += 1;
         }
         let deactivated = 0;
-        if (options.complete && provider !== 'hirebase') {
+        if (complete) {
           const missing = await tx
             .update(collectionJobs)
             .set({ active: false, inactiveAt: observedAt })
@@ -441,7 +530,7 @@ export class PostgresCollectionStore implements CollectionStore {
             .returning({ sourceJobId: collectionJobs.sourceJobId });
           deactivated = missing.length;
         }
-        return { retained, deactivated };
+        return { retained, deactivated, complete };
       })
     );
   }

@@ -1,6 +1,6 @@
 # Kyu
 
-A self-hosted Markdown resume editor and manually collected job catalog. There is no authentication: run only on a private machine/network with one trusted operator.
+A self-hosted Markdown resume editor and enabled-company job catalog. There is no authentication: run only on a private machine/network with one trusted operator.
 
 ## Local development
 
@@ -16,7 +16,7 @@ yarn dev --hostname 127.0.0.1
 
 Create `.env` only if it does not already exist. `/` redirects to `/jobs`; the editor remains at `/resumes`. If another workspace uses port 5432, choose a free port and update both `POSTGRES_PORT` and `DATABASE_URL`. Use a distinct Compose project name per workspace; never reset another workspace's containers or volumes.
 
-The initial resume migration expects a **fresh database** and does not convert the former section-based schema. A database already using that migration can apply the additive collection migration without resetting its resumes. Databases that exercised unpublished feature-branch migrations require explicit reconciliation, not an automatic reset.
+The initial resume migration expects a **fresh database** and does not convert the former section-based schema. Development collection migrations have been consolidated into one baseline. A database that applied the discarded collection history must be explicitly rebuilt from fresh storage; this is **not an incremental upgrade**. Export any data you want to keep before a reset, and target only this workspace's database. The initial resume migration remains unchanged.
 
 ## Editing and exports
 
@@ -31,19 +31,20 @@ Imports are reviewed and editable before creating a new resume, never replacemen
 
 ## Job collection
 
-The `/jobs` catalog reads PostgreSQL only. Browser reads, startup, builds and automated tests never contact job providers. Hirebase, Ashby and Greenhouse are supported; all bundled board/search examples remain disabled until explicitly selected.
+The `/jobs` catalog reads PostgreSQL only. Enable companies at `/companies`; an always-on **pg-boss worker** refreshes enabled companies hourly. Normal `yarn dev` / `yarn start` startup launches Next.js and the separate worker together. There is no Collect button or collection command, and enabling a company waits for the next cycle rather than starting an immediate scan. Browser reads and switches never call providers.
 
 ```sh
-test -f collector.local.json || cp collector.local.example.json collector.local.json
-# Edit enabledBoards and searches before collection.
-yarn collect:config validate
-yarn collect --hirebase-budget 0           # enabled boards only
-yarn collect --hirebase-budget 2           # at most two returned Hirebase records
+yarn db:migrate
+# Review/edit and enable role/location filters in collection_searches using SQL or yarn db:studio.
+yarn dev --hostname 127.0.0.1
+# Enable companies at /companies; the worker picks them up on the next hourly UTC cycle.
 ```
 
-Add `HIREBASE_API_KEY` only to this workspace's server environment for Hirebase. Free currently allows 500 **returned records** per UTC month, including duplicates/nonmatches. Persistent accounting, provider capacity and the explicit invocation cap all apply. No plan is upgraded. Live Hirebase verification remains outstanding; no key/request was used during implementation.
+The consolidated migration seeds the existing seven employers and three example filters, all disabled. Company choices and filters live in PostgreSQL. Old `collector.local.json` settings are not imported or read by collection. No enabled companies or filters means no provider calls and no catalog deletion. Hirebase searches remain paused, even with a configured key.
 
-See [collector operations](collector/README.md) for budgets, partial-source behavior, pruning/purge and verification limits, and [directory/configuration rules](collector/DIRECTORY.md) for matching, attribution and reviewed contributions.
+Each cycle makes at most **50 outbound attempts**, including retries and Greenhouse pay details, one at a time with at least one second between starts. Persistent attempt order rotates coverage across enabled companies; provider cooldowns survive restarts and later cycles. Partial/failed/limited refreshes cannot close unseen jobs, and closure permission is locked/rechecked through its database transaction. Directory files are migration inputs only; additions/removals require a reviewed data migration, not an automatic sync. pg-boss owns its separate PostgreSQL queue schema; no Redis or external broker is required.
+
+See [collector operations](collector/README.md) for reports, purge and verification limits, and [directory rules](collector/DIRECTORY.md) for database filters, safe directory updates and attribution.
 
 ## Migrations across branches
 
@@ -54,7 +55,7 @@ yarn db:generate --name descriptive_feature_name
 yarn drizzle-kit check
 ```
 
-The published `0000_resume_documents` migration remains unchanged. Timestamp names reduce filename collisions, but Drizzle still has a shared journal and linked snapshot history. Rebase onto current main before generating the final **unapplied** feature migration; regenerate pending branch artifacts against the combined schema rather than hand-merging parallel snapshots. Never rename/rewrite applied migrations. Keep divergent development branches on separate databases. See [database contract](db/SPEC.md) for preservation and rollback boundaries.
+The published `0000_resume_documents` migration remains unchanged. Timestamp names reduce filename collisions, but Drizzle still has a shared journal and linked snapshot history. Rebase onto current main before generating the final **unapplied** feature migration; regenerate pending branch artifacts against the combined schema rather than hand-merging parallel snapshots. Except for the explicitly authorized development consolidation above, do not rename/rewrite applied migrations. Keep divergent development branches on separate databases. See [database contract](db/SPEC.md) for preservation and rollback boundaries.
 
 ## Checks
 
@@ -72,4 +73,4 @@ The database runners create/remove only their own ephemeral loopback PostgreSQL 
 
 Local verification uses installed Node 24.14.1; the `.nvmrc` version, 26.13.1, remains unverified here. No deployment or push is performed by these checks.
 
-Contracts: [architecture](ARCHITECTURE.md), [resume editor](app/resumes/SPEC.md), [catalog](jobs/SPEC.md), [collector](collector/SPEC.md), [database](db/SPEC.md). Private references remain ignored and are not runtime inputs.
+Contracts: [architecture](ARCHITECTURE.md), [resume editor](app/resumes/SPEC.md), [catalog](jobs/SPEC.md), [companies](companies/SPEC.md), [collector](collector/SPEC.md), [database](db/SPEC.md). Private references remain ignored and are not runtime inputs.

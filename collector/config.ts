@@ -172,7 +172,7 @@ function boards(value: unknown): Board[] {
       if (boolean(data.enabled, `${path}.enabled`)) {
         invalid(
           `${path}.enabled`,
-          'candidates must be disabled; select boards in collector.local.json'
+          'candidates must be disabled; enable companies in PostgreSQL or /companies'
         );
       }
       const provenance = object(
@@ -324,44 +324,12 @@ function searches(value: unknown): SavedSearch[] {
   );
 }
 
-/** Parse untrusted JSON files, including duplicate JSON keys and the optional full search override. */
-export function parseConfig(
-  employersJson: string,
-  searchesJson: string,
-  localJson?: string
-): CollectionConfig {
-  const config = {
+/** Validate untrusted employer/filter JSON, including duplicate raw object keys. */
+export function parseConfig(employersJson: string, searchesJson: string): CollectionConfig {
+  return {
     boards: boards(parseJson(employersJson, 'employers.json')),
     searches: searches(parseJson(searchesJson, 'searches.json')),
   };
-  if (localJson === undefined) {
-    return config;
-  }
-  const local = object(
-    parseJson(localJson, 'collector.local.json'),
-    ['enabledBoards', 'searches'],
-    'collector.local.json'
-  );
-  const knownKeys = new Set(config.boards.map(boardKey));
-  const enabledKeys = unique(
-    array(local.enabledBoards, MAX_BOARDS, 'enabledBoards').map((key) => {
-      if (typeof key !== 'string' || !knownKeys.has(key)) {
-        invalid('enabledBoards', 'key does not identify a configured board');
-      }
-      return key;
-    }),
-    (key) => key,
-    'enabledBoards'
-  );
-  const enabled = new Set(enabledKeys);
-  config.boards = config.boards.map((board) => ({
-    ...board,
-    enabled: enabled.has(boardKey(board)),
-  }));
-  if (local.searches !== undefined) {
-    config.searches = searches(local.searches);
-  }
-  return config;
 }
 
 function readJsonFile(path: string): string {
@@ -371,18 +339,10 @@ function readJsonFile(path: string): string {
   return readFileSync(path, 'utf8');
 }
 
-/** Read collector/{employers,searches}.json and optional project-root collector.local.json. */
-export function loadConfig(projectRoot: string = process.cwd()): CollectionConfig {
-  const employersJson = readJsonFile(join(projectRoot, 'collector', 'employers.json'));
-  const searchesJson = readJsonFile(join(projectRoot, 'collector', 'searches.json'));
-  let localJson: string | undefined;
-  try {
-    localJson = readJsonFile(join(projectRoot, 'collector.local.json'));
-  } catch (error) {
-    // Only a missing override is optional; malformed files and permission errors fail closed.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
-    }
-  }
-  return parseConfig(employersJson, searchesJson, localJson);
+/** Offline migration inputs only; collection reads its configuration from PostgreSQL. */
+export function loadSeedConfig(projectRoot: string = process.cwd()): CollectionConfig {
+  return parseConfig(
+    readJsonFile(join(projectRoot, 'collector', 'employers.json')),
+    readJsonFile(join(projectRoot, 'collector', 'searches.json'))
+  );
 }

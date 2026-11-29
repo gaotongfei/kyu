@@ -238,6 +238,7 @@ test('upserts only matches, deletes present nonmatches, respects suppression, an
   const nonmatch = { ...job('no-match'), title: 'Accountant' };
   f.replies.push(
     [],
+    [[true, false]],
     [
       ['one', job()],
       ['no-match', job('no-match')],
@@ -254,7 +255,8 @@ test('upserts only matches, deletes present nonmatches, respects suppression, an
       searches: [search],
       observedAt,
     })
-  ).toEqual({ retained: 1, deactivated: 1 });
+  ).toEqual({ retained: 1, deactivated: 1, complete: true });
+  expect(query(f, /from "collection_employers"/).text).toContain('for update');
   const inserted = query(f, /^insert into "collection_jobs"/);
   const update = updateClause(inserted);
   expect(update).toContain('"active" =');
@@ -318,7 +320,11 @@ test.each([
   ['hirebase', true, 0],
 ])('empty source %s complete=%s deactivates %s rows', async (source, complete, expected) => {
   const f = fixture();
-  f.replies.push([], [], [], [['one'], ['two']]);
+  f.replies.push([]);
+  if (complete && source !== 'hirebase') {
+    f.replies.push([[true, false]]);
+  }
+  f.replies.push([], [], [['one'], ['two']]);
   expect(
     await f.store.persistSource([], {
       source: source as string,
@@ -326,13 +332,32 @@ test.each([
       searches: [search],
       observedAt,
     })
-  ).toEqual({ retained: 0, deactivated: expected });
+  ).toEqual({ retained: 0, deactivated: expected, complete: Boolean(expected) });
   const updates = f.queries.filter((entry) => /^update "collection_jobs"/.test(entry.text));
   expect(updates).toHaveLength(expected ? 1 : 0);
   expect(updates.map((entry) => entry.params)).toEqual(
     expected ? [[false, observedAt.toISOString(), source, true]] : []
   );
 });
+
+test.each([{ permission: [] }, { permission: [[false, false]] }, { permission: [[false, true]] }])(
+  'missing, disabled or retired permission cannot authorize closure: %j',
+  async ({ permission }) => {
+    const f = fixture();
+    f.replies.push([], permission, [], []);
+    await expect(
+      f.store.persistSource([], {
+        source: 'ashby:fixture',
+        complete: true,
+        searches: [search],
+        observedAt,
+      })
+    ).resolves.toEqual({ retained: 0, deactivated: 0, complete: false });
+    expect(query(f, /from "collection_employers"/).text).toContain('for update');
+    expect(f.queries.some((entry) => /^update "collection_jobs"/.test(entry.text))).toBe(false);
+    expect(f.events).toEqual(['begin', 'commit']);
+  }
+);
 
 test.each([
   { source: 'ashby:fixture', jobs: [job('one', 'ashby:other')] },
