@@ -510,8 +510,8 @@ export function JobCatalog({ result }: { result: CatalogResult }) {
                       </p>
                     ) : (
                       <p>
-                        Enable saved searches and employer boards in the local configuration, then
-                        run <code>yarn collect --hirebase-budget 0</code> for enabled boards.
+                        Enable <a href="/companies">companies</a> and role/location filters in
+                        PostgreSQL.
                       </p>
                     )}
                   </div>

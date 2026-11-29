@@ -600,12 +600,14 @@ describe('JobCatalog', () => {
     }
   });
 
-  it('shows an honest no-data state with manual configuration/CLI guidance and no sample rows', () => {
+  it('shows an honest no-data state with database/Companies guidance and no obsolete collection command or sample rows', () => {
     const { container } = render(<JobCatalog result={fixtureCatalog({ jobs: [], total: 0 })} />);
     expect(screen.getByRole('heading', { name: 'No collected jobs to show.' })).toBeInTheDocument();
-    expect(screen.getByText(/Enable saved searches and employer boards/)).toHaveTextContent(
-      'yarn collect --hirebase-budget 0'
+    expect(screen.getByText(/role\/location filters in/)).toHaveTextContent(
+      'Enable companies and role/location filters in PostgreSQL.'
     );
+    expect(screen.getByRole('link', { name: /^companies$/ })).toHaveAttribute('href', '/companies');
+    expect(container).not.toHaveTextContent(/yarn collect|local configuration/);
     expect(screen.getByText('Not collected yet.')).toBeInTheDocument();
     expect(container.querySelector('details')).toBeNull();
     expect(screen.getByText('Showing 0–0 of 0 · Page 1 of 1')).toBeInTheDocument();
@@ -630,7 +632,7 @@ describe('JobCatalog', () => {
       'href',
       '/jobs?inactive=1'
     );
-    expect(screen.queryByText(/Enable saved searches/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /^companies$/ })).not.toBeInTheDocument();
   });
 
   it.each(['configuration', 'database'] as const)(
