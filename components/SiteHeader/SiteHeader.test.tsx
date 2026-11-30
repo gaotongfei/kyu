@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/react';
 import { SiteHeader } from './SiteHeader';
 
 describe('SiteHeader', () => {
-  it.each(['jobs', 'resumes'] as const)(
+  it.each(['jobs', 'resumes', 'companies'] as const)(
     'marks only %s as current in shared navigation',
     (activePage) => {
       render(<SiteHeader activePage={activePage} />);
@@ -10,13 +10,18 @@ describe('SiteHeader', () => {
       expect(header).toHaveTextContent('kyu.');
       const navigation = within(header).getByRole('navigation', { name: 'Main navigation' });
       const links = within(navigation).getAllByRole('link');
-      expect(links).toHaveLength(2);
-      expect(links[0]).toHaveTextContent('Discover');
-      expect(links[0]).toHaveAttribute('href', '/jobs');
-      expect(links[1]).toHaveTextContent('Resumes');
-      expect(links[1]).toHaveAttribute('href', '/resumes');
-      expect(links[activePage === 'jobs' ? 0 : 1]).toHaveAttribute('aria-current', 'page');
-      expect(links[activePage === 'jobs' ? 1 : 0]).not.toHaveAttribute('aria-current');
+      expect(links).toHaveLength(3);
+      const pages = ['jobs', 'resumes', 'companies'];
+      const labels = ['Discover', 'Resumes', 'Companies'];
+      links.forEach((link, index) => {
+        expect(link).toHaveTextContent(labels[index]);
+        expect(link).toHaveAttribute('href', `/${pages[index]}`);
+      });
+      const activeLink = links[pages.indexOf(activePage)];
+      expect(activeLink).toHaveAttribute('aria-current', 'page');
+      expect(
+        links.filter((link) => link !== activeLink).map((link) => link.hasAttribute('aria-current'))
+      ).toEqual([false, false]);
     }
   );
 });

@@ -16,34 +16,33 @@ Changes from upstream: select seven rows; convert CSV to JSON; add canonical boa
 
 These are unverified **candidates**. No vendor certification, employer-legitimacy certification or endorsement is claimed. The directory license does not grant rights to the jobs, descriptions, trademarks or other third-party content. Revalidate each enabled board during collection and follow provider/source terms for storage, display and deletion.
 
-## Configuration
+## Database configuration and migration inputs
 
-`loadConfig(projectRoot = process.cwd())` reads `collector/employers.json`, `collector/searches.json`, and an optional **project-root** `collector.local.json`. It performs no network requests. Keep the local override out of version control; do not put credentials in any of these files. A missing override is fine; malformed/unreadable overrides fail closed.
+Runtime collection reads only `collection_employers` and `collection_searches` in PostgreSQL. Employer permission lives in the `enabled` column, separate from board metadata and historical outcomes. Use `/companies` to enable/disable employers. Retired entries cannot be enabled or scanned. An existing local override or old observation snapshot never grants permission.
 
-All committed candidates must have `enabled: false`; only the local override enables boards. All three shipped searches are disabled examples, not recommendations or universal eligibility claims. Operators must choose their own phrases, geography and work styles before enabling collection.
-
-Example local override (the `searches` array replaces, rather than merges with, the committed searches; omitting it preserves those searches):
+Saved role/location filters live in `collection_searches.config`, a JSON object per matching `id`. Review/edit them with SQL or `yarn db:studio`; no filter editor is provided. For example:
 
 ```json
 {
-  "enabledBoards": ["ashby:ashby", "greenhouse:anthropic"],
-  "searches": [
-    {
-      "id": "my-software-search",
-      "name": "My configured software search",
-      "enabled": true,
-      "titlePhrases": ["software engineer", "software developer"],
-      "countries": ["US", "Canada"],
-      "locationPhrases": [],
-      "allowUnknownLocation": false,
-      "workArrangements": ["remote", "hybrid"],
-      "allowUnknownWorkArrangement": false
-    }
-  ]
+  "id": "my-software-search",
+  "name": "My software search",
+  "enabled": true,
+  "titlePhrases": ["software engineer", "software developer"],
+  "countries": ["US", "CA"],
+  "locationPhrases": [],
+  "allowUnknownLocation": false,
+  "workArrangements": ["remote", "hybrid"],
+  "allowUnknownWorkArrangement": false
 }
 ```
 
-- JSON files contain arrays of boards/searches. Unknown fields, missing required fields, wrong types, duplicate JSON object keys (even escaped equivalents), duplicate board keys/search IDs, duplicate normalized phrases/countries/work styles and duplicate/unknown enabled board keys are rejected. `enabledBoards` is required in a local override; an empty list enables nothing.
+`employers.json` and `searches.json` are **offline migration inputs**, not runtime configuration. All employers and initial filter examples seed disabled. A large directory does not expand scan scope: only database-enabled, nonretired boards are requested, subject to the invocation request cap.
+
+For a reviewed directory change, edit the seed directory, run `yarn collect:config validate`, generate an empty data migration with `yarn db:generate --custom --name directory_update`, and put the reviewed output of `yarn collect:config seed-sql` into that pending SQL migration. Keep the new journal entry later than the current applied history; do not rewrite applied migrations. Test the migration in an isolated database before applying it. These commands do not probe employer boards.
+
+The SQL represents the **complete directory**, not a partial import: missing identities retire and disable existing entries. New identities start disabled; metadata updates preserve unchanged operator choices; explicitly reintroduced retired identities start disabled. Empty input retires everything. Jobs, observed outcomes and suppressions are never deleted by a directory update. Filter seeds insert missing disabled examples only and never overwrite database-edited filters. Deleting a filter seed does not delete its database row; filter administration is explicit.
+
+- JSON seed files contain arrays of boards/searches. Unknown fields, missing required fields, wrong types, duplicate JSON object keys (even escaped equivalents), duplicate identities and duplicate normalized phrases/countries/work styles are rejected.
 - Only `ashby` and `greenhouse` are supported. Lever and arbitrary URL targets are rejected. Board slugs and search IDs start with an ASCII alphanumeric character and contain only ASCII alphanumerics, `-` or `_`, up to 80 characters. No dots, paths, encodings, query strings or URL targets.
 - `boardKey(board)` is exactly `provider:slug`. `boardUrl(provider, slug)` constructs exactly `https://jobs.ashbyhq.com/{slug}` or `https://boards.greenhouse.io/{slug}`. Contributed `boardUrl` must equal that value byte-for-byte. Outbound requests must use validated provider/slug construction, **never contributed URLs**, including provenance URLs. Attribution URLs are metadata only.
 - Limits: 1 MiB per JSON file, 16 nesting levels, 500 boards, 50 searches, 30 phrases per phrase list, 120 characters per phrase, 200 per company/search name, 2 countries and 3 work styles. Board provenance requires an HTTPS attribution URL (up to 2048 characters, no credentials), nullable full lowercase commit hash, nullable valid `YYYY-MM-DD` crawl date and nullable license label (up to 120 characters).
@@ -55,7 +54,7 @@ Example local override (the `searches` array replaces, rather than merges with, 
 
 ## Contributions
 
-Propose candidate records through a reviewed pull request, with source provenance, attribution and original crawl date. Keep candidates disabled, preserve upstream attribution, run the fixture validation/matching tests and CI checks, and obtain maintainer review before an operator enables anything. A successful API response is not certification or a grant of job-content rights. Do not sweep the upstream directory, import Lever, or replace the pinned source without an explicit decision.
+Propose candidate records and their explicit directory migration through a reviewed pull request, with source provenance, attribution and original crawl date. Keep candidates disabled, preserve upstream attribution, run validation/matching and migration gates, and obtain maintainer review before an operator enables anything. A successful API response is not certification or a grant of job-content rights. Do not sweep the upstream directory, import Lever, or replace the pinned source without an explicit decision.
 
 ## Upstream license notice (verbatim)
 

@@ -1,9 +1,21 @@
 import type { UsageLedger } from './hirebase';
-import type { Board, CollectedJob, CollectionConfig, RunReport, SavedSearch } from './types';
+import type {
+  Board,
+  BoardProvider,
+  CollectedJob,
+  CollectionConfig,
+  RunReport,
+  SavedSearch,
+} from './types';
 
 export interface CollectionStore {
   acquireLock(): Promise<() => Promise<void>>;
   assertLock(): Promise<void>;
+  loadConfig(): Promise<CollectionConfig>;
+  isBoardEnabled(source: string): Promise<boolean>;
+  noteBoardAttempt(source: string, at: Date): Promise<boolean>;
+  providerAvailableAt(provider: BoardProvider): Promise<Date | null>;
+  deferProvider(provider: BoardProvider, until: Date): Promise<void>;
   startRun(report: RunReport, config: CollectionConfig): Promise<void>;
   saveReport(report: RunReport): Promise<void>;
   prune(searches: SavedSearch[]): Promise<number>;
@@ -15,7 +27,7 @@ export interface CollectionStore {
       searches: SavedSearch[];
       observedAt: Date;
     }
-  ): Promise<{ retained: number; deactivated: number }>;
+  ): Promise<{ retained: number; deactivated: number; complete: boolean }>;
   noteBoard(
     board: Board,
     outcome: {

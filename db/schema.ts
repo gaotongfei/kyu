@@ -13,10 +13,12 @@ import {
 } from 'drizzle-orm/pg-core';
 import type {
   Board,
+  BoardProvider,
   CollectedJob,
   CollectionConfig,
   Provider,
   RunReport,
+  SavedSearch,
 } from '../collector/types';
 
 export const resumes = pgTable(
@@ -59,6 +61,73 @@ export const collectionJobs = pgTable(
       table.lastObservedAt,
       table.source,
       table.sourceJobId
+    ),
+  ]
+);
+
+/** Authoritative operator permission, separate from collectionBoards' observed outcomes. */
+export const collectionEmployers = pgTable(
+  'collection_employers',
+  {
+    source: text('source').primaryKey(),
+    board: jsonb('board').$type<Omit<Board, 'enabled'>>().notNull(),
+    enabled: boolean('enabled').notNull().default(false),
+    retired: boolean('retired').notNull().default(false),
+    lastAttemptedAt: timestamp('last_attempted_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'collection_employers_identity',
+      sql`coalesce(
+        jsonb_typeof(${table.board}) = 'object'
+        AND jsonb_typeof(${table.board}->'provider') = 'string'
+        AND ${table.board}->>'provider' IN ('ashby', 'greenhouse')
+        AND jsonb_typeof(${table.board}->'slug') = 'string'
+        AND ${table.board}->>'slug' ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$'
+        AND ${table.source} = (${table.board}->>'provider') || ':' || (${table.board}->>'slug')
+        AND jsonb_typeof(${table.board}->'boardUrl') = 'string'
+        AND ${table.board}->>'boardUrl' = CASE ${table.board}->>'provider'
+          WHEN 'ashby' THEN 'https://jobs.ashbyhq.com/'
+          WHEN 'greenhouse' THEN 'https://boards.greenhouse.io/'
+        END || (${table.board}->>'slug')
+        AND NOT (${table.board} ? 'enabled'), false)`
+    ),
+    check(
+      'collection_employers_retired_disabled',
+      sql`NOT ${table.retired} OR NOT ${table.enabled}`
+    ),
+  ]
+);
+
+export const collectionSearches = pgTable(
+  'collection_searches',
+  {
+    id: text('id').primaryKey(),
+    config: jsonb('config').$type<SavedSearch>().notNull(),
+  },
+  (table) => [
+    check(
+      'collection_searches_identity',
+      sql`coalesce(
+        jsonb_typeof(${table.config}) = 'object'
+        AND jsonb_typeof(${table.config}->'id') = 'string'
+        AND ${table.id} ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$'
+        AND ${table.config}->>'id' = ${table.id}
+        AND jsonb_typeof(${table.config}->'enabled') = 'boolean', false)`
+    ),
+  ]
+);
+
+export const collectionProviderCooldowns = pgTable(
+  'collection_provider_cooldowns',
+  {
+    provider: text('provider').$type<BoardProvider>().primaryKey(),
+    blockedUntil: timestamp('blocked_until', { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    check(
+      'collection_provider_cooldowns_provider',
+      sql`${table.provider} IN ('ashby', 'greenhouse')`
     ),
   ]
 );

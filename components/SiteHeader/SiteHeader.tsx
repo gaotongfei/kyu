@@ -1,6 +1,6 @@
 import classes from './SiteHeader.module.css';
 
-export function SiteHeader({ activePage }: { activePage: 'jobs' | 'resumes' }) {
+export function SiteHeader({ activePage }: { activePage: 'jobs' | 'resumes' | 'companies' }) {
   return (
     <header className={classes.header}>
       <div className={classes.wordmark}>
@@ -12,6 +12,9 @@ export function SiteHeader({ activePage }: { activePage: 'jobs' | 'resumes' }) {
         </a>
         <a href="/resumes" aria-current={activePage === 'resumes' ? 'page' : undefined}>
           Resumes
+        </a>
+        <a href="/companies" aria-current={activePage === 'companies' ? 'page' : undefined}>
+          Companies
         </a>
       </nav>
     </header>

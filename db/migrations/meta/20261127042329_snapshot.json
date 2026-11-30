@@ -1,5 +1,5 @@
 {
-  "id": "9833c038-1f3b-457b-88be-8ef383de3bf7",
+  "id": "828eb1a3-42f7-476f-9b0a-3934b0a9bed5",
   "prevId": "5e1aa2d2-b2c8-4b84-abec-3a3343dc9902",
   "version": "7",
   "dialect": "postgresql",
@@ -51,6 +51,60 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.collection_employers": {
+      "name": "collection_employers",
+      "schema": "",
+      "columns": {
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "board": {
+          "name": "board",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "retired": {
+          "name": "retired",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "last_attempted_at": {
+          "name": "last_attempted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "collection_employers_identity": {
+          "name": "collection_employers_identity",
+          "value": "coalesce(\n        jsonb_typeof(\"collection_employers\".\"board\") = 'object'\n        AND jsonb_typeof(\"collection_employers\".\"board\"->'provider') = 'string'\n        AND \"collection_employers\".\"board\"->>'provider' IN ('ashby', 'greenhouse')\n        AND jsonb_typeof(\"collection_employers\".\"board\"->'slug') = 'string'\n        AND \"collection_employers\".\"board\"->>'slug' ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$'\n        AND \"collection_employers\".\"source\" = (\"collection_employers\".\"board\"->>'provider') || ':' || (\"collection_employers\".\"board\"->>'slug')\n        AND jsonb_typeof(\"collection_employers\".\"board\"->'boardUrl') = 'string'\n        AND \"collection_employers\".\"board\"->>'boardUrl' = CASE \"collection_employers\".\"board\"->>'provider'\n          WHEN 'ashby' THEN 'https://jobs.ashbyhq.com/'\n          WHEN 'greenhouse' THEN 'https://boards.greenhouse.io/'\n        END || (\"collection_employers\".\"board\"->>'slug')\n        AND NOT (\"collection_employers\".\"board\" ? 'enabled'), false)"
+        },
+        "collection_employers_retired_disabled": {
+          "name": "collection_employers_retired_disabled",
+          "value": "NOT \"collection_employers\".\"retired\" OR NOT \"collection_employers\".\"enabled\""
+        }
+      },
       "isRLSEnabled": false
     },
     "public.collection_jobs": {
@@ -179,6 +233,36 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.collection_provider_cooldowns": {
+      "name": "collection_provider_cooldowns",
+      "schema": "",
+      "columns": {
+        "provider": {
+          "name": "provider",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "blocked_until": {
+          "name": "blocked_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "collection_provider_cooldowns_provider": {
+          "name": "collection_provider_cooldowns_provider",
+          "value": "\"collection_provider_cooldowns\".\"provider\" IN ('ashby', 'greenhouse')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.collection_reservations": {
@@ -330,6 +414,36 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.collection_searches": {
+      "name": "collection_searches",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "config": {
+          "name": "config",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "collection_searches_identity": {
+          "name": "collection_searches_identity",
+          "value": "coalesce(\n        jsonb_typeof(\"collection_searches\".\"config\") = 'object'\n        AND jsonb_typeof(\"collection_searches\".\"config\"->'id') = 'string'\n        AND \"collection_searches\".\"id\" ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$'\n        AND \"collection_searches\".\"config\"->>'id' = \"collection_searches\".\"id\"\n        AND jsonb_typeof(\"collection_searches\".\"config\"->'enabled') = 'boolean', false)"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.collection_suppressions": {

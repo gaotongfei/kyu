@@ -7,9 +7,18 @@ import { join, resolve } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import {
+  isCompanyEnabled,
+  listCompanies,
+  loadCollectionConfig,
+  setCompanyEnabled,
+} from '../companies/repository';
 import { connectDatabase } from '../db/core';
 import {
   collectionBoards,
+  collectionEmployers,
+  collectionSearches,
+  collectionProviderCooldowns,
   collectionJobs,
   collectionReservations,
   collectionRuns,
@@ -19,10 +28,11 @@ import {
 } from '../db/schema';
 import { queryCatalog } from '../jobs/catalog';
 import { catalogFilters } from '../jobs/filters';
-import { loadConfig } from './config';
-import { normalizeHirebase } from './hirebase';
+import { loadSeedConfig } from './config';
+import { collectHirebase, freeUsage, normalizeHirebase } from './hirebase';
 import { ProviderHttp } from './http';
 import { runCollection } from './run';
+import { directorySeedSql } from './seed';
 import { PostgresCollectionStore } from './store';
 import type { CollectedJob, CollectionConfig, RunReport, SavedSearch } from './types';
 
@@ -47,7 +57,7 @@ const search: SavedSearch = {
   allowUnknownWorkArrangement: false,
 };
 const config: CollectionConfig = {
-  boards: loadConfig()
+  boards: loadSeedConfig()
     .boards.filter((board) =>
       ['ashby:ashby', 'greenhouse:figma'].includes(`${board.provider}:${board.slug}`)
     )
@@ -95,6 +105,18 @@ const scope = (source: string, complete = false, day = 24) => ({
   searches: [search],
   observedAt: at(day),
 });
+async function configureCollection(value: CollectionConfig) {
+  await connection.db.update(collectionEmployers).set({ enabled: false });
+  for (const board of value.boards) {
+    await setCompanyEnabled(connection.db, `${board.provider}:${board.slug}`, board.enabled);
+  }
+  await connection.db.delete(collectionSearches);
+  if (value.searches.length) {
+    await connection.db
+      .insert(collectionSearches)
+      .values(value.searches.map((entry) => ({ id: entry.id, config: entry })));
+  }
+}
 async function rows() {
   return connection.db
     .select()
@@ -209,6 +231,10 @@ beforeEach(async () => {
   await connection.db.delete(collectionBoards);
   await connection.db.delete(collectionSuppressions);
   await connection.db.delete(collectionUsage);
+  await connection.db.delete(collectionProviderCooldowns);
+  await connection.db.delete(collectionEmployers);
+  await connection.db.delete(collectionSearches);
+  await connection.client.unsafe(directorySeedSql(loadSeedConfig()));
   store = new PostgresCollectionStore(connection.db, connection.client);
 });
 
@@ -221,7 +247,13 @@ test('editor-only database upgrades without changing resume data and migrations 
   assert.deepEqual(retained, preservedResume);
   const tables =
     await connection.client`select tablename from pg_tables where schemaname='public' and tablename like 'collection_%'`;
-  assert.equal(tables.length, 6);
+  assert.equal(tables.length, 9);
+  const employers = await connection.db.select().from(collectionEmployers);
+  assert.equal(employers.length, 7);
+  assert(employers.every((entry) => !entry.enabled && !entry.retired));
+  const searches = await connection.db.select().from(collectionSearches);
+  assert.equal(searches.length, 3);
+  assert(searches.every((entry) => !entry.config.enabled));
 });
 
 test('repeat ingestion preserves identity, first observed and separate cross-source provenance', async () => {
@@ -262,6 +294,7 @@ test('only matches persist, retaining all reported locations and unknown facts',
 });
 
 test('only complete matching board scopes close absent jobs; Hirebase never closes by absence', async () => {
+  await configureCollection(config);
   for (const source of ['ashby:ashby', 'greenhouse:figma', 'hirebase']) {
     await store.persistSource([job(source, 'old')], scope(source));
   }
@@ -343,7 +376,196 @@ test('failed pay details preserve earlier compensation and board verification ti
   assert.equal(saved.lastStatus, 'failed');
 });
 
+test('database-disabled selection makes no calls and preserves previously collected jobs', async () => {
+  await configureCollection({ boards: [], searches: [search] });
+  await store.persistSource([job('ashby:ashby', 'old')], scope('ashby:ashby'));
+  await store.noteBoard(
+    config.boards[0],
+    { status: 'success', message: null, verified: true, successful: true },
+    at(24)
+  );
+  const previous = await rows();
+  let requests = 0;
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      fetch: async () => {
+        requests += 1;
+        throw new Error('No provider may be contacted');
+      },
+    }),
+  });
+  assert.equal(requests, 0);
+  assert.equal(result.status, 'skipped');
+  assert.equal(result.requests?.attempted, 0);
+  assert.deepEqual(await rows(), previous);
+});
+
+test('only the database-enabled company is collected despite disabled peers in the directory', async () => {
+  await configureCollection({
+    boards: config.boards.map((board) => ({ ...board, enabled: board.provider === 'ashby' })),
+    searches: [search],
+  });
+  const requests: string[] = [];
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      fetch: async (url) => {
+        requests.push(String(url));
+        assert(String(url).startsWith('https://api.ashbyhq.com/'));
+        return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
+      },
+    }),
+  });
+  assert.equal(result.status, 'success');
+  assert.equal(requests.length, 1);
+  assert.equal(result.sources[0].source, 'ashby:ashby');
+  assert.equal(await isCompanyEnabled(connection.db, 'greenhouse:figma'), false);
+  assert.equal((await listCompanies(connection.db)).enabledCount, 1);
+  assert.deepEqual(
+    (await loadCollectionConfig(connection.db)).boards.map((board) => board.provider),
+    ['ashby']
+  );
+});
+
+test('database disablement during a list stops details and cannot deactivate unseen jobs', async () => {
+  const greenhouse = config.boards.find((board) => board.provider === 'greenhouse')!;
+  await configureCollection({ boards: [greenhouse], searches: [search] });
+  await store.persistSource([job('greenhouse:figma', 'old')], scope('greenhouse:figma'));
+  let requests = 0;
+  let clock = 0;
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      fetch: async () => {
+        requests += 1;
+        await setCompanyEnabled(connection.db, 'greenhouse:figma', false);
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                id: 'new',
+                title: 'Fixture Software Engineer',
+                location: { name: 'Toronto, Canada' },
+              },
+            ],
+            meta: { total: 1 },
+          })
+        );
+      },
+    }),
+  });
+  assert.equal(requests, 1);
+  assert.equal(result.sources[0].complete, false);
+  assert.equal(result.sources[0].status, 'partial');
+  assert.equal((await rows()).find((row) => row.sourceJobId === 'old')?.active, true);
+  assert.equal(
+    (await rows()).find((row) => row.sourceJobId === 'new')?.payload.detailsComplete,
+    false
+  );
+});
+
+test('a committed disable after the final runner check cannot authorize closure or a complete report', async () => {
+  const board = config.boards.find((entry) => entry.provider === 'ashby')!;
+  await configureCollection({ boards: [board], searches: [search] });
+  await store.persistSource([job('ashby:ashby', 'unseen')], scope('ashby:ashby'));
+  const persist = store.persistSource.bind(store);
+  store.persistSource = async (jobs, options) => {
+    assert.equal(options.complete, true, 'runner passed its final permission check');
+    await setCompanyEnabled(connection.db, 'ashby:ashby', false);
+    return persist(jobs, options);
+  };
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      fetch: async () => new Response(JSON.stringify({ apiVersion: '1', jobs: [] })),
+    }),
+  });
+  assert.equal((await rows())[0].active, true);
+  assert.equal(result.sources[0].complete, false);
+  assert.equal(result.sources[0].status, 'partial');
+  assert.equal(result.sources[0].deactivated, 0);
+  assert.match(result.sources[0].message!, /disabled or retired/);
+  assert.equal((await connection.db.select().from(collectionBoards))[0].lastStatus, 'partial');
+});
+
+test('capped automatic cycles rotate by persistent attempt time instead of starving later companies', async () => {
+  const template = loadSeedConfig().boards[0];
+  const boards = Array.from({ length: 55 }, (_, index) => ({
+    ...template,
+    enabled: true,
+    slug: `fixture-${String(index).padStart(2, '0')}`,
+    company: `Fixture ${index}`,
+    boardUrl: `https://jobs.ashbyhq.com/fixture-${String(index).padStart(2, '0')}`,
+  }));
+  await connection.client.unsafe(directorySeedSql({ boards, searches: [] }));
+  await configureCollection({ boards, searches: [search] });
+  const observed = new Set<string>();
+  const perCycle: string[][] = [];
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    let clock = 0;
+    const requests: string[] = [];
+    perCycle.push(requests);
+    const result = await runCollection(
+      new PostgresCollectionStore(connection.db, connection.client),
+      {
+        now: () => new Date(Date.UTC(2026, 10, 27, 12 + cycle)),
+        http: new ProviderHttp({
+          now: () => clock,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          fetch: async (url) => {
+            requests.push(String(url));
+            observed.add(String(url));
+            return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
+          },
+        }),
+      }
+    );
+    assert.equal(result.requests?.attempted, 50);
+    assert.equal(requests.length, 50);
+  }
+  assert.equal(observed.size, 55);
+  assert(perCycle[1].slice(0, 5).every((url) => !perCycle[0].includes(url)));
+});
+
+test('Retry-After cooldowns survive the next cycle and cannot be shortened by another write', async () => {
+  await configureCollection(config);
+  const started = Date.now();
+  let clock = started;
+  const first = await runCollection(store, {
+    http: new ProviderHttp({
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      fetch: async (url) =>
+        String(url).includes('ashbyhq')
+          ? new Response('{}', { status: 429, headers: { 'Retry-After': '7200' } })
+          : new Response(JSON.stringify({ jobs: [], meta: { total: 0 } })),
+    }),
+  });
+  assert.equal(first.requests?.attempted, 2);
+  const laterStore = new PostgresCollectionStore(connection.db, connection.client);
+  await laterStore.deferProvider('ashby', new Date(started + 60_000));
+  assert((await laterStore.providerAvailableAt('ashby'))!.getTime() >= started + 7_200_000);
+  const urls: string[] = [];
+  const next = await runCollection(laterStore, {
+    http: new ProviderHttp({
+      fetch: async (url) => {
+        urls.push(String(url));
+        return new Response(JSON.stringify({ jobs: [], meta: { total: 0 } }));
+      },
+    }),
+  });
+  assert.equal(next.requests?.attempted, 1);
+  assert(urls.every((url) => url.includes('boards-api.greenhouse.io')));
+  assert.equal(next.sources.find((source) => source.provider === 'ashby')?.status, 'skipped');
+});
+
 test('a failing source leaves earlier rows untouched while another source commits', async () => {
+  await configureCollection(config);
   await store.persistSource([job('greenhouse:figma', 'old')], scope('greenhouse:figma'));
   const http = new ProviderHttp({
     retries: 0,
@@ -365,11 +587,11 @@ test('a failing source leaves earlier rows untouched while another source commit
           )
         : new Response('{}', { status: 503 }),
   });
-  const result = await runCollection(store, config, { http, hirebaseBudget: 2 });
+  const result = await runCollection(store, { http });
   assert.equal(result.status, 'partial');
   assert.deepEqual(
     result.sources.map((source) => source.status),
-    ['success', 'failed', 'skipped']
+    ['success', 'failed']
   );
   assert.equal((await rows()).length, 2);
   const previous = (await rows()).find((row) => row.source === 'greenhouse:figma')!;
@@ -402,6 +624,7 @@ test(
       boards: config.boards.filter((board) => board.provider === 'ashby'),
       searches: [search],
     };
+    await configureCollection(boardOnly);
     let oldRequests = 0;
     const oldHttp = new ProviderHttp({
       retries: 0,
@@ -428,16 +651,13 @@ test(
               })
             ),
         });
-        const fresh = await runCollection(other, boardOnly, { http: freshHttp, hirebaseBudget: 0 });
+        const fresh = await runCollection(other, { http: freshHttp });
         assert.equal(fresh.status, 'success');
         return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
       },
     });
     try {
-      await assert.rejects(
-        runCollection(store, boardOnly, { http: oldHttp, hirebaseBudget: 0 }),
-        /lease was lost|fenced/
-      );
+      await assert.rejects(runCollection(store, { http: oldHttp }), /lease was lost|fenced/);
       assert.equal(oldRequests, 1);
       const stored = await rows();
       assert.equal(stored.length, 1);
@@ -588,6 +808,7 @@ test('a source transaction rolls back every row on database failure', async () =
 });
 
 test('read-only catalog filtering, literal wildcards, stable pagination and inactive inclusion use PostgreSQL', async () => {
+  await configureCollection(config);
   const fixtures = Array.from({ length: 30 }, (_, index) =>
     job('ashby:ashby', `job-${String(index).padStart(2, '0')}`)
   );
@@ -609,7 +830,7 @@ test('read-only catalog filtering, literal wildcards, stable pagination and inac
   assert.equal((await queryCatalog(connection.db, catalogFilters({ inactive: '1' }))).total, 31);
 });
 
-test('repeat Hirebase runs charge returned duplicates, not unique persisted jobs', async () => {
+test('retained Hirebase adapter fixtures charge duplicates without exposing a runtime search trigger', async () => {
   let returned = 0;
   const key = 'fixture-api-key-never-live';
   const http = new ProviderHttp({
@@ -656,17 +877,36 @@ test('repeat Hirebase runs charge returned duplicates, not unique persisted jobs
       );
     },
   });
+  const account = createHash('sha256').update(key).digest('hex');
   for (let index = 0; index < 2; index += 1) {
-    const result = await runCollection(
-      new PostgresCollectionStore(connection.db, connection.client),
-      { boards: [], searches: [search] },
-      { hirebaseBudget: 1, hirebaseKey: key, http }
-    );
-    assert.equal(result.status, 'success');
-    assert.equal(result.hirebase.returned, 1);
+    const adapterStore = new PostgresCollectionStore(connection.db, connection.client);
+    const release = await adapterStore.acquireLock();
+    const snapshot = report();
+    try {
+      await adapterStore.startRun(snapshot, { boards: [], searches: [search] });
+      const usage = await freeUsage(http, key, new Date());
+      const ledger = await adapterStore.ledger(account, usage.period, snapshot.id);
+      const result = await collectHirebase({
+        http,
+        key,
+        searches: [search],
+        budget: 1,
+        usage,
+        ledger,
+        now: () => new Date(),
+        onJobs: async (jobs) =>
+          (await adapterStore.persistSource(jobs, scope('hirebase'))).retained,
+      });
+      assert.equal(result.returned, 1);
+      snapshot.status = 'success';
+      snapshot.finishedAt = new Date().toISOString();
+      snapshot.sources = result.sources;
+      await adapterStore.saveReport(snapshot);
+    } finally {
+      await release();
+    }
   }
   assert.equal((await rows()).length, 1);
-  const account = createHash('sha256').update(key).digest('hex');
   const [usage] = await connection.db
     .select()
     .from(collectionUsage)
@@ -675,15 +915,10 @@ test('repeat Hirebase runs charge returned duplicates, not unique persisted jobs
   assert(!JSON.stringify(await connection.db.select().from(collectionRuns)).includes(key));
 });
 
-test('ordinary CLI runs independently under Node and reports no-enabled-searches without live requests', () => {
+test('legacy manual collection is rejected before database or provider access', () => {
   const folder = mkdtempSync(join(tmpdir(), 'kyu-collection-cli-'));
   try {
-    mkdirSync(join(folder, 'collector'));
-    writeFileSync(
-      join(folder, 'collector', 'employers.json'),
-      readFileSync(join(root, 'collector', 'employers.json'))
-    );
-    writeFileSync(join(folder, 'collector', 'searches.json'), '[]');
+    writeFileSync(join(folder, 'collector.local.json'), 'malformed legacy input must be ignored');
     const cli = spawnSync(
       process.execPath,
       [
@@ -694,15 +929,19 @@ test('ordinary CLI runs independently under Node and reports no-enabled-searches
       ],
       {
         cwd: folder,
-        env: { ...process.env, DATABASE_URL: databaseUrl, HIREBASE_API_KEY: '' },
+        env: {
+          ...process.env,
+          DATABASE_URL: 'invalid-database-must-not-be-used',
+          HIREBASE_API_KEY: 'never-used',
+        },
         encoding: 'utf8',
         timeout: 30000,
       }
     );
-    assert.equal(cli.status, 2, cli.stderr);
-    const result = JSON.parse(cli.stdout);
+    assert.equal(cli.status, 1);
+    const result = JSON.parse(cli.stderr);
     assert.equal(result.status, 'failed');
-    assert.match(result.sources[0].message, /No enabled saved searches/);
+    assert.match(result.message, /runs automatically/);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

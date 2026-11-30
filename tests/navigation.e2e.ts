@@ -1,7 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 
 async function layout(page: Page) {
-  return page.locator('header').evaluate((header) => {
+  await expect(page.getByRole('status', { name: 'Loading companies' })).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: /^Loading catalog/ })).toHaveCount(0);
+  return page.getByRole('banner').evaluate((header) => {
     const bounds = (element: Element) => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return { x, y, width, height };
@@ -11,14 +13,14 @@ async function layout(page: Page) {
       header: bounds(header),
       wordmark: bounds(header.firstElementChild!),
       links: Array.from(header.querySelectorAll('nav a'), bounds),
-      main: bounds(document.querySelector('main')!),
+      main: bounds(header.parentElement!.querySelector('main')!),
       pageWidth: document.documentElement.scrollWidth,
     };
   });
 }
 
 for (const colorScheme of ['light', 'dark'] as const) {
-  test(`Jobs and Resumes share navbar and content geometry in ${colorScheme} mode`, async ({
+  test(`Jobs, Resumes and Companies share navbar and content geometry in ${colorScheme} mode`, async ({
     page,
   }) => {
     await page.emulateMedia({ colorScheme });
@@ -62,6 +64,22 @@ for (const colorScheme of ['light', 'dark'] as const) {
           fullPage: true,
         });
       }
+      await navigation.getByRole('link', { name: 'Companies' }).click();
+      await expect(navigation.locator('[aria-current="page"]')).toHaveText('Companies');
+      const companies = await layout(page);
+      expect(companies.frame).toMatchObject({ x: jobs.frame.x, width: jobs.frame.width });
+      expect(companies.header).toEqual(jobs.header);
+      expect(companies.wordmark).toEqual(jobs.wordmark);
+      expect(companies.links).toEqual(jobs.links);
+      expect(companies.main.x).toBe(jobs.main.x);
+      expect(companies.main.width).toBe(jobs.main.width);
+      expect(companies.pageWidth).toBe(width);
+      if (width === 1440 || width === 320) {
+        await page.screenshot({
+          path: `.thinkrail/context/verification/navbar-companies-${colorScheme}-${width}.png`,
+          fullPage: true,
+        });
+      }
     }
   });
 }
@@ -70,7 +88,7 @@ test('shared navigation supports keyboard, touch targets and 200% text at 320px'
   page,
 }) => {
   await page.setViewportSize({ width: 320, height: 1000 });
-  for (const route of ['/jobs', '/resumes']) {
+  for (const route of ['/jobs', '/resumes', '/companies']) {
     await page.goto(route);
     await page.evaluate(() => {
       document.documentElement.style.fontSize = '200%';

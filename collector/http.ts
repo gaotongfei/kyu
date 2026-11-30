@@ -14,6 +14,19 @@ export class ProviderError extends Error {
   }
 }
 
+export const COLLECTION_REQUEST_LIMIT = 50;
+const COLLECTION_INTERVAL_MS = 1000;
+
+export class CollectionStopped extends ProviderError {}
+
+type BoardPolicy = {
+  attempts: number;
+  lastStarted: number | null;
+  pausedHosts: Set<string>;
+  tail: Promise<void>;
+  onCooldown?: (host: string, until: Date) => Promise<void>;
+};
+
 export interface HttpOptions {
   fetch?: typeof fetch;
   sleep?: (milliseconds: number) => Promise<void>;
@@ -22,6 +35,7 @@ export interface HttpOptions {
   retries?: number;
   maxRetryWaitMs?: number;
   beforeRequest?: () => Promise<void>;
+  now?: () => number;
 }
 
 export class ProviderHttp {
@@ -32,8 +46,12 @@ export class ProviderHttp {
   private readonly retries: number;
   private readonly maxRetryWaitMs: number;
   private readonly beforeRequest?: () => Promise<void>;
+  private readonly now: () => number;
 
-  constructor(options: HttpOptions = {}) {
+  constructor(
+    options: HttpOptions = {},
+    private readonly boardPolicy?: BoardPolicy
+  ) {
     this.fetcher = options.fetch ?? globalThis.fetch;
     this.sleep =
       options.sleep ??
@@ -43,29 +61,76 @@ export class ProviderHttp {
     this.retries = options.retries ?? 2;
     this.maxRetryWaitMs = options.maxRetryWaitMs ?? 10000;
     this.beforeRequest = options.beforeRequest;
+    this.now = options.now ?? Date.now;
   }
 
-  guarded(check: () => Promise<void>): ProviderHttp {
-    return new ProviderHttp({
+  private options(): HttpOptions {
+    return {
       fetch: this.fetcher,
       sleep: this.sleep,
       timeoutMs: this.timeoutMs,
       maxBytes: this.maxBytes,
       retries: this.retries,
       maxRetryWaitMs: this.maxRetryWaitMs,
-      beforeRequest: async () => {
-        await this.beforeRequest?.();
-        await check();
-      },
+      beforeRequest: this.beforeRequest,
+      now: this.now,
+    };
+  }
+
+  forBoards(
+    options: { onCooldown?: (host: string, until: Date) => Promise<void> } = {}
+  ): ProviderHttp {
+    return new ProviderHttp(this.options(), {
+      attempts: 0,
+      lastStarted: null,
+      pausedHosts: new Set(),
+      tail: Promise.resolve(),
+      onCooldown: options.onCooldown,
     });
   }
 
-  async request(url: string, init: RequestInit = {}): Promise<HttpReply> {
+  get requestCount(): number {
+    return this.boardPolicy?.attempts ?? 0;
+  }
+
+  guarded(check: () => Promise<void>): ProviderHttp {
+    return new ProviderHttp(
+      {
+        fetch: this.fetcher,
+        sleep: this.sleep,
+        timeoutMs: this.timeoutMs,
+        maxBytes: this.maxBytes,
+        retries: this.retries,
+        maxRetryWaitMs: this.maxRetryWaitMs,
+        now: this.now,
+        beforeRequest: async () => {
+          await this.beforeRequest?.();
+          await check();
+        },
+      },
+      this.boardPolicy
+    );
+  }
+
+  request(url: string, init: RequestInit = {}): Promise<HttpReply> {
+    if (!this.boardPolicy) {
+      return this.performRequest(url, init);
+    }
+    const pending = this.boardPolicy.tail.then(() => this.performRequest(url, init));
+    this.boardPolicy.tail = pending.then(
+      () => {},
+      () => {}
+    );
+    return pending;
+  }
+
+  private async performRequest(url: string, init: RequestInit): Promise<HttpReply> {
     const target = new URL(url);
     const allowed = ['api.hirebase.org', 'api.ashbyhq.com', 'boards-api.greenhouse.io'];
     if (
       target.protocol !== 'https:' ||
       !allowed.includes(target.hostname) ||
+      (this.boardPolicy !== undefined && target.hostname === 'api.hirebase.org') ||
       target.port ||
       target.username ||
       target.password ||
@@ -75,7 +140,25 @@ export class ProviderHttp {
     }
     const method = init.method ?? 'GET';
     for (let attempt = 0; ; attempt += 1) {
+      if (this.boardPolicy) {
+        if (this.boardPolicy.attempts >= COLLECTION_REQUEST_LIMIT) {
+          throw new CollectionStopped('Invocation request limit reached; remaining work skipped');
+        }
+        if (this.boardPolicy.pausedHosts.has(target.hostname)) {
+          throw new CollectionStopped('Provider paused after throttling; remaining work skipped');
+        }
+        if (this.boardPolicy.lastStarted !== null) {
+          const delay = COLLECTION_INTERVAL_MS - (this.now() - this.boardPolicy.lastStarted);
+          if (delay > 0) {
+            await this.sleep(delay);
+          }
+        }
+      }
       await this.beforeRequest?.();
+      if (this.boardPolicy) {
+        this.boardPolicy.attempts += 1;
+        this.boardPolicy.lastStarted = this.now();
+      }
       let response: Response;
       try {
         response = await this.fetcher(url, {
@@ -102,17 +185,39 @@ export class ProviderHttp {
           const seconds = Number(retryAfter);
           delay = Number.isFinite(seconds)
             ? Math.max(0, seconds * 1000)
-            : Math.max(0, Date.parse(retryAfter) - Date.now());
+            : Math.max(0, Date.parse(retryAfter) - this.now());
         }
         await response.body?.cancel();
-        if (
+        const throttled = response.status === 429 || (retryable && retryAfter !== null);
+        const canRetry =
           retryable &&
           attempt < this.retries &&
           Number.isFinite(delay) &&
-          delay <= this.maxRetryWaitMs
-        ) {
+          delay <= this.maxRetryWaitMs;
+        if (this.boardPolicy && throttled) {
+          const cooldown = Number.isFinite(delay) ? Math.max(0, delay) : 3_600_000;
+          const wait =
+            !canRetry && response.status === 429 && !retryAfter
+              ? Math.max(cooldown, 3_600_000)
+              : cooldown;
+          try {
+            await this.boardPolicy.onCooldown?.(
+              target.hostname,
+              new Date(Math.min(this.now() + wait, 8_640_000_000_000_000))
+            );
+          } catch {
+            this.boardPolicy.pausedHosts.add(target.hostname);
+            throw new CollectionStopped(
+              'Provider cooldown could not be saved; remaining work skipped'
+            );
+          }
+        }
+        if (canRetry) {
           await this.sleep(delay);
           continue;
+        }
+        if (this.boardPolicy && (response.status === 429 || (retryable && retryAfter))) {
+          this.boardPolicy.pausedHosts.add(target.hostname);
         }
         throw new ProviderError(
           quota ? 'Provider allowance exhausted' : `Provider returned HTTP ${response.status}`,

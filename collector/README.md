@@ -1,43 +1,52 @@
 # Collector operations
 
-Run migrations and configure the ignored project-root `collector.local.json` before invoking collection. [DIRECTORY.md](DIRECTORY.md) documents the candidate registry, saved-search fields, matching and licensed source attribution. Nothing is scheduled or invoked by the browser.
+Collection runs continuously through pg-boss. Apply migrations to a compatible fresh database, review saved role/location filters in PostgreSQL, start the app, and enable companies at `/companies`. The instance remains private-network, single trusted operator; public administration/authentication is not supplied.
 
-## Configure and invoke
-
-```sh
-test -f collector.local.json || cp collector.local.example.json collector.local.json
-# Choose explicit enabledBoards and searches; defaults are disabled.
-yarn collect:config validate
-yarn collect --hirebase-budget 0           # enabled boards only
-yarn collect --hirebase-budget 2           # small Hirebase result allocation
-yarn collect --hirebase-budget available   # explicitly use remaining Free capacity
-```
-
-For Hirebase, add `HIREBASE_API_KEY` only to this workspace's server environment. A requested search without a key is skipped and the run is incomplete. Use `enabledBoards: []` to run Hirebase alone. Unknown, legacy, paid or billed-overage allowances fail closed; nothing upgrades a plan.
-
-Free currently allows **500 returned records/month**, resetting on the first UTC day. Duplicates, nonmatches and repeat observations consume capacity. Provider remaining allowance, the invocation cap and persistent local accounting all apply. Ambiguous spending remains reserved and is not blindly retried. `available` can exhaust the month's allowance.
-
-The local `searches` list replaces the bundled list. Unknown required facts are excluded unless opted in; remote is not country/work-authorization evidence. Search edits prune nonmatching content on the next invocation: **disabling every search clears the catalog**. Previously excluded jobs require a refetch to be included.
-
-## Reports, partial results and deletion
-
-The JSON report includes source completeness/counts/messages and requested/reserved/returned/uncertain Hirebase usage. Retained counts mean upsert observations, not unique new jobs. Exit codes are `0` success, `2` incomplete/report failure and `1` setup/execution exception. Successful sources commit independently, and interrupted spending is not reset.
-
-Only complete same-board refreshes close missing listings. Partial sources preserve old observations, including previously collected compensation when a pay-detail lookup fails. Hirebase search absence never proves closure. The page exposes dates and stale/incomplete-source notices. A lost database lease stops new calls/writes; row fencing prevents stale runs overwriting a newer invocation.
+## Startup and cadence
 
 ```sh
-# Small, explicitly incomplete board sample; cannot close missing jobs:
-yarn collect --hirebase-budget 0 --max-board-jobs 5
-# Delete source content and suppress re-ingestion of that identity:
-yarn collect purge --source hirebase --job-id PROVIDER_JOB_ID --confirm delete
-# Import only selected identifiers from the pinned directory; no board probing/activation:
-yarn collect:config import ashby:SELECTED_SLUG greenhouse:SELECTED_SLUG
+yarn db:migrate
+yarn db:studio   # review/edit collection_searches.config, including enabled
+yarn dev --hostname 127.0.0.1
+# Or build and use yarn start for the long-running production app.
 ```
 
-Purge uses the exact source/ID shown in job details (`hirebase`, `ashby:BOARD`, `greenhouse:BOARD`). Follow source deletion notices and terms. Directory/API access is not blanket permission to redistribute job content. Global Hirebase expiration-feed synchronization is not implemented; its 14-day feed cannot recover arbitrary stale history. Candidate contributions remain disabled and require validation plus maintainer review. Lever and arbitrary URL crawling are unsupported.
+Normal app startup supervises Next.js and a separate long-running worker. SIGINT, SIGTERM and terminal hangup shut down the owned processes together; job grace is bounded rather than leaving a detached collector alive. The worker registers one hourly UTC pg-boss schedule. Company switches change permission only: newly enabled companies wait for the next cycle. There is no Collect button, manual collection command, automatic enablement or immediate enqueue on switching. pg-boss owns its separate queue schema in the same PostgreSQL database; application tables remain Drizzle-owned.
+
+The database is authoritative. The migration seeds seven employers and three illustrative filters, all disabled. Existing local overrides and historical board snapshots do not authorize scanning. No enabled companies or filters produces a reported no-op with no provider calls or catalog deletion. Ordinary enabled-filter edits re-evaluate stored jobs on the next nonempty cycle; previously excluded content needs refetching. A saved-filter UI is not provided.
+
+Hirebase searches and all LLM work remain paused. Keys in the environment never trigger Hirebase usage. Historical jobs, suppressions and conservative usage accounting remain intact. No provider subscription action is performed.
+
+## Request limits, rotation and reports
+
+Each hourly cycle has a hard **50-attempt cap**, counting successful calls, failures, retries and Greenhouse pay details. Requests are serialized with at least one second between starts. Existing bounded timeouts, response sizes and HTTP retry limits apply. pg-boss does not immediately replay failed cycles; later scheduled cycles are separate work. Queue exclusivity and the existing PostgreSQL advisory lease prevent overlapping collection, while run-row fencing rejects stale writes.
+
+Only database-enabled, nonretired Ashby/Greenhouse boards are contacted. Permission is checked immediately before each attempt, after pacing. Disabling a company stops subsequent requests; already in-flight work may finish. Closure rechecks and locks the employer row inside the source transaction, serializing with disablement/retirement through commit. Removing permission cannot authorize a complete refresh or deactivate unseen jobs afterward.
+
+Company ordering uses persistent last-attempt time, so capped cycles rotate across enabled employers rather than always starting at the same board. Cooldowns are persisted per provider: serviceable Retry-After delays are honored, and longer/exhausted throttles stop that provider without discarding its cooldown at the next cycle or restart. Independent providers can still succeed.
+
+A large Greenhouse board may consume the cycle's allowance on pay details and remain partial; the collector does not claim a complete refresh or silently close unseen listings. Detail pagination/resumption is not implemented: a later visit can recheck the same initial details. This conservative limit avoids turning continuous operation into unbounded requests.
+
+Reports record attempted/maximum requests, source status/completeness/counts, safe messages and observation dates. Enabled sources not reached are marked skipped. Successful sources commit independently. Failed/partial/limited/disabled/retired sources cannot close unseen jobs. Previously collected pay survives failed detail lookups with a stale marker. Source facts and independent provenance remain visible in `/jobs`.
+
+## Development migrations and directory updates
+
+Development collection history has been consolidated into one fresh baseline. Databases that applied the discarded collection migrations require an **explicit reset/rebuild**; applying the new history over them is not a safe upgrade. Preserve any wanted data before resetting and identify the exact workspace-owned target. No other workspace/shared database is reset automatically. The initial resume migration stays unchanged.
+
+[DIRECTORY.md](DIRECTORY.md) owns future reviewed directory migrations, matching fields and upstream attribution. Seed files are not runtime configuration. Updates add new companies disabled, preserve unchanged permissions/attempt timestamps, and retire removals without purging job history. Reintroduced companies start disabled. Filter seeds never overwrite database edits; missing filter seeds do not remove database rows.
+
+## Source deletion
+
+```sh
+yarn collect:purge --source ashby:BOARD --job-id PROVIDER_JOB_ID --confirm delete
+# Historical Hirebase records can still be purged:
+yarn collect:purge --source hirebase --job-id PROVIDER_JOB_ID --confirm delete
+```
+
+Purge is administrative deletion, not collection. It deletes source content and suppresses re-ingestion of that identity, with no provider request. Use the exact source/ID from job details. Follow source deletion notices and terms; API/directory access is not blanket permission to redistribute job content. Lever and arbitrary crawling remain unsupported.
 
 ## Verification boundaries
 
-`yarn test:collection:postgres` creates a uniquely labeled PostgreSQL 18 container on a random loopback port with temporary storage. It checks ownership before cleanup and never drops an existing database/volume; `postgres:18-alpine` is pulled if absent. All automated provider responses are fixtures, regardless of environment keys.
+`yarn test:collection:postgres` uses uniquely labeled, disposable PostgreSQL 18 containers on random loopback ports. Cleanup verifies ownership and never targets an existing database/volume. Gates exercise fresh migrations, directory permissions/retirement, rotation/cooldowns, queue execution, partial-source safety, lease fencing and retained accounting. Provider responses are fixtures regardless of environment keys. Browser checks use a separate disposable database and do not start a provider-capable production worker.
 
-Initial live compatibility checks used only one Ashby list, one Greenhouse list and one Greenhouse pay detail, without application-database persistence. **Hirebase remains fixture-verified: no live key/request was used.** Official docs were reviewed, but direct access to its application terms page was blocked; verify current plan/source terms before use. No deployment, publishing or provider subscription is part of collection.
+No live provider or LLM calls were made for this change. Retained adapters' original compatibility checks used one Ashby list, one Greenhouse list and one pay detail. Hirebase remains fixture-verified with no active search trigger. No deployment, publishing or upgrade is part of this task.
