@@ -327,8 +327,11 @@ test('search edits remove out-of-scope content without falsely closing jobs', as
   assert.equal((await rows()).length, 1);
   const changed = { ...search, id: 'replacement' };
   assert.equal(await store.prune([changed]), 0);
-  assert.deepEqual((await rows())[0].matchedSearchIds, ['replacement']);
-  assert.equal(await store.prune([{ ...changed, enabled: false }]), 1);
+  const matched = await rows();
+  assert.deepEqual(matched[0].matchedSearchIds, ['replacement']);
+  assert.equal(await store.prune([{ ...changed, enabled: false }]), 0);
+  assert.deepEqual(await rows(), matched);
+  assert.equal(await store.prune([{ ...changed, titlePhrases: ['accountant'] }]), 1);
   assert.equal((await rows()).length, 0);
 });
 
@@ -426,6 +429,42 @@ test('only the database-enabled company is collected despite disabled peers in t
     (await loadCollectionConfig(connection.db)).boards.map((board) => board.provider),
     ['ashby']
   );
+});
+
+test('unfiltered hourly refresh retains valid listings and only closes missing jobs on the refreshed board', async () => {
+  const source = 'ashby:ashby';
+  const other = 'greenhouse:figma';
+  const board = config.boards.find((entry) => entry.provider === 'ashby')!;
+  await configureCollection({ boards: [board], searches: [] });
+  await store.persistSource([job(source, 'missing')], scope(source));
+  await store.persistSource([job(other, 'other-board')], scope(other));
+  const requests: string[] = [];
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      sleep: async () => {},
+      fetch: async (url) => {
+        requests.push(String(url));
+        return new Response(
+          JSON.stringify({
+            apiVersion: '1',
+            jobs: [{ id: 'new', title: 'Marketing Manager', isListed: true }],
+          })
+        );
+      },
+    }),
+  });
+  assert.deepEqual(requests, [
+    'https://api.ashbyhq.com/posting-api/job-board/ashby?includeCompensation=true',
+  ]);
+  assert.equal(result.status, 'success');
+  assert.equal(result.removedOutOfScope, 0);
+  assert.equal(result.sources[0].deactivated, 1);
+  const retained = await rows();
+  const discovered = retained.find((row) => row.sourceJobId === 'new');
+  assert.equal(discovered?.title, 'Marketing Manager');
+  assert.deepEqual(discovered?.matchedSearchIds, []);
+  assert.equal(retained.find((row) => row.sourceJobId === 'missing')?.active, false);
+  assert.equal(retained.find((row) => row.sourceJobId === 'other-board')?.active, true);
 });
 
 test('database disablement during a list stops details and cannot deactivate unseen jobs', async () => {
