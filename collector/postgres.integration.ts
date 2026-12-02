@@ -468,6 +468,69 @@ test('database disablement during a list stops details and cannot deactivate uns
   );
 });
 
+test('a limited enable refresh preserves unseen jobs and cannot replace the hourly catalog report', async () => {
+  const target = 'greenhouse:figma';
+  const other = 'ashby:ashby';
+  await configureCollection({
+    ...config,
+    searches: [{ ...search, titlePhrases: ['Fixture Only'] }],
+  });
+  await connection.db
+    .update(collectionEmployers)
+    .set({ syncRequestedAt: null })
+    .where(eq(collectionEmployers.source, other));
+  await store.persistSource([job(target, 'unseen')], scope(target));
+  await store.persistSource([job(other, 'unrelated')], scope(other));
+  const previous = {
+    ...report(),
+    startedAt: at(24).toISOString(),
+    finishedAt: at(24).toISOString(),
+    status: 'success' as const,
+  };
+  await connection.db.insert(collectionRuns).values({
+    id: previous.id,
+    startedAt: at(24),
+    finishedAt: at(24),
+    status: previous.status,
+    report: previous,
+    config,
+  });
+  await connection.db.insert(collectionRequestBudget).values({
+    id: 1,
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') + interval '1 hour'`,
+    attempts: 9,
+    enableAttempts: 9,
+  });
+  const requests: string[] = [];
+  const result = await runCollection(store, {
+    trigger: 'enable',
+    http: new ProviderHttp({
+      sleep: async () => {},
+      fetch: async (url) => {
+        requests.push(String(url));
+        return new Response(
+          JSON.stringify({
+            jobs: [{ id: 'new', title: 'Fixture Only', location: { name: 'Toronto, Canada' } }],
+            meta: { total: 1 },
+          })
+        );
+      },
+    }),
+  });
+  assert.deepEqual(requests, [
+    'https://boards-api.greenhouse.io/v1/boards/figma/jobs?content=true',
+  ]);
+  assert.equal(result.sources.length, 1);
+  assert.equal(result.sources[0].source, target);
+  assert.equal(result.sources[0].status, 'partial');
+  assert.equal(result.sources[0].deactivated, 0);
+  const retained = await rows();
+  assert.equal(retained.find((row) => row.sourceJobId === 'unseen')?.active, true);
+  assert.equal(retained.find((row) => row.sourceJobId === 'unrelated')?.active, true);
+  assert.equal(retained.find((row) => row.sourceJobId === 'new')?.payload.detailsComplete, false);
+  assert.equal((await queryCatalog(connection.db, catalogFilters({}))).lastRun?.id, previous.id);
+});
+
 test('a committed disable after the final runner check cannot authorize closure or a complete report', async () => {
   const board = config.boards.find((entry) => entry.provider === 'ashby')!;
   await configureCollection({ boards: [board], searches: [search] });
@@ -541,7 +604,11 @@ test('hourly and enable attempts share a persistent allowance without moving ski
   assert.equal(await store.reserveBoardAttempt('ashby:missing', at(25), 'enable'), 'disabled');
   assert.deepEqual(await connection.db.select().from(collectionRequestBudget), []);
 
-  for (let index = 0; index < 10; index += 1) {
+  assert.equal(await store.reserveBoardAttempt(source, at(25), 'enable'), 'allowed');
+  await connection.db.update(collectionRequestBudget).set({
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') + interval '1 hour'`,
+  });
+  for (let index = 1; index < 10; index += 1) {
     assert.equal(await store.reserveBoardAttempt(source, at(25), 'enable'), 'allowed');
   }
   const successor = new PostgresCollectionStore(connection.db, connection.client);

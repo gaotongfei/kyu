@@ -89,6 +89,7 @@ export interface RunReport {
   startedAt: string;
   finishedAt: string | null;
   status: 'running' | 'success' | 'partial' | 'failed' | 'interrupted' | 'skipped';
+  trigger?: CollectionTrigger;
   sources: SourceResult[];
   message?: string;
   requests?: { attempted: number; limit: number };

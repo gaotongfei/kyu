@@ -31,6 +31,7 @@ function fixtureStore(config = fixtureConfig()) {
   const store: jest.Mocked<CollectionStore> = {
     acquireLock: jest.fn(async () => release),
     assertLock: jest.fn(async () => {}),
+    claimPendingSyncs: jest.fn(async () => []),
     loadConfig: jest.fn(async () => config),
     isBoardEnabled: jest.fn<
       ReturnType<CollectionStore['isBoardEnabled']>,
@@ -173,6 +174,36 @@ test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
     expect(release).toHaveBeenCalled();
   }
 );
+
+test('enable delivery with nothing to claim avoids a misleading empty run report', async () => {
+  const { store, release } = fixtureStore();
+  const fetcher = jest.fn();
+  const report = await runCollection(store, { trigger: 'enable', http: http(fetcher) });
+  expect(report).toMatchObject({
+    status: 'skipped',
+    trigger: 'enable',
+    requests: { attempted: 0 },
+  });
+  expect(store.claimPendingSyncs).toHaveBeenCalledTimes(1);
+  expect(store.loadConfig).not.toHaveBeenCalled();
+  expect(store.startRun).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
+test('a denied shared allowance never calls the provider or prunes from an enable delivery', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(0, 1);
+  store.claimPendingSyncs.mockResolvedValue(['ashby:ashby']);
+  store.reserveBoardAttempt.mockResolvedValue('limited');
+  const fetcher = jest.fn();
+  const report = await runCollection(store, { trigger: 'enable', http: http(fetcher) });
+  expect(store.loadConfig).toHaveBeenCalledWith(['ashby:ashby']);
+  expect(store.reserveBoardAttempt).toHaveBeenCalledWith('ashby:ashby', expect.any(Date), 'enable');
+  expect(store.prune).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(report.sources[0]).toMatchObject({ status: 'skipped', complete: false, deactivated: 0 });
+});
 
 test('only enabled companies receive requests; connected Hirebase credentials never trigger work', async () => {
   const { store, config } = fixtureStore();

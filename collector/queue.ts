@@ -5,15 +5,20 @@ import type {
   ScheduleOptions,
   StopOptions,
   UpdateQueueOptions,
+  UpdateRequest,
   WorkOptions,
 } from 'pg-boss';
-import type { RunReport } from './types';
+import type { CollectionTrigger, RunReport } from './types';
 
-export const COLLECTION_QUEUE = 'kyu-collection';
+const LEGACY_COLLECTION_QUEUE = 'kyu-collection';
+export const COLLECTION_QUEUE = 'kyu-collection-v2';
 export const COLLECTION_CRON = '0 * * * *';
 export const COLLECTION_EXPIRATION_SECONDS = 1800;
 export const COLLECTION_STOP_TIMEOUT_MS = 30_000;
 
+const collectionKey = 'collection';
+const hourlyJob = { trigger: 'hourly' } as const;
+const dispatchIntervalMs = 2_000;
 const jobOptions: QueueOptions = {
   retryLimit: 0,
   expireInSeconds: COLLECTION_EXPIRATION_SECONDS,
@@ -28,24 +33,61 @@ export interface CollectionBoss {
   createQueue(name: string, options: Omit<Queue, 'name'>): Promise<void>;
   getQueue(name: string): Promise<Pick<Queue, 'policy'> | null>;
   updateQueue(name: string, options: UpdateQueueOptions): Promise<void>;
-  schedule(name: string, cron: string, data: null, options: ScheduleOptions): Promise<void>;
+  schedule(
+    name: string,
+    cron: string,
+    data: typeof hourlyJob,
+    options: ScheduleOptions
+  ): Promise<void>;
+  unschedule(name: string): Promise<void>;
+  upsert(request: UpdateRequest): Promise<unknown>;
   work(
     name: string,
     options: WorkOptions,
-    handler: (jobs: Job[]) => Promise<CycleResult>
+    handler: (jobs: Job<object | null>[]) => Promise<CycleResult>
   ): Promise<string>;
   stop(options: StopOptions): Promise<void>;
 }
 
 export function createCollectionQueue(options: {
   boss: CollectionBoss;
-  run: () => Promise<CycleResult>;
+  run: (trigger: CollectionTrigger) => Promise<CycleResult>;
+  hasPendingSyncs: () => Promise<boolean>;
   log: (event: string) => void;
 }) {
-  const { boss, run, log } = options;
+  const { boss, run, hasPendingSyncs, log } = options;
   let active = false;
   let stopping = false;
   let stopPromise: Promise<void> | undefined;
+  let dispatchTimer: ReturnType<typeof setTimeout> | undefined;
+  let dispatchPromise: Promise<void> | undefined;
+  let dispatchFailed = false;
+
+  function scheduleDispatch(delay: number) {
+    dispatchTimer = setTimeout(() => {
+      dispatchPromise = dispatch().finally(() => {
+        if (!stopping) {
+          scheduleDispatch(dispatchIntervalMs);
+        }
+      });
+    }, delay);
+    dispatchTimer.unref();
+  }
+
+  async function dispatch() {
+    try {
+      if ((await hasPendingSyncs()) && !stopping) {
+        // A wake may reuse, but must never rewrite, a queued hourly job. See collector/SPEC.md.
+        await boss.upsert({ name: COLLECTION_QUEUE, options: { singletonKey: collectionKey } });
+      }
+      dispatchFailed = false;
+    } catch {
+      if (!dispatchFailed && !stopping) {
+        log('dispatch-error: pending company syncs could not be queued; will retry');
+      }
+      dispatchFailed = true;
+    }
+  }
 
   // Queue diagnostics and delivery policy: see collector/SPEC.md.
   boss.on('error', () => log('queue-error: check database availability and queue configuration'));
@@ -54,19 +96,21 @@ export function createCollectionQueue(options: {
   return {
     async start(): Promise<void> {
       await boss.start();
-      await boss.createQueue(COLLECTION_QUEUE, { policy: 'exclusive', ...jobOptions });
-      // Existing-queue policy: see collector/SPEC.md.
+      await boss.createQueue(COLLECTION_QUEUE, { policy: 'singleton', ...jobOptions });
       const queue = await boss.getQueue(COLLECTION_QUEUE);
-      if (queue?.policy !== 'exclusive') {
-        throw new Error('Collection queue requires the exclusive policy');
+      if (queue?.policy !== 'singleton') {
+        throw new Error('Collection queue requires the singleton policy');
       }
       await boss.updateQueue(COLLECTION_QUEUE, jobOptions);
-      await boss.schedule(COLLECTION_QUEUE, COLLECTION_CRON, null, {
+      await boss.schedule(COLLECTION_QUEUE, COLLECTION_CRON, hourlyJob, {
         ...jobOptions,
         key: '',
+        singletonKey: collectionKey,
+        priority: 1,
         tz: 'UTC',
         missed: 'skip',
       });
+      await boss.unschedule(LEGACY_COLLECTION_QUEUE);
       await boss.work(
         COLLECTION_QUEUE,
         { batchSize: 1, localConcurrency: 1, pollingIntervalSeconds: 2 },
@@ -76,26 +120,31 @@ export function createCollectionQueue(options: {
           }
           active = true;
           try {
-            const report = await run();
+            const { data } = jobs[0];
+            if (data !== null && (!('trigger' in data) || data.trigger !== 'hourly')) {
+              throw new Error('Invalid collection job');
+            }
+            const report = await run(data === null ? 'enable' : 'hourly');
             log(`cycle-${report.status}`);
             return { status: report.status };
           } catch {
-            log('cycle-error: collection outcome may be incomplete; waiting for the next cycle');
+            log('cycle-error: collection outcome may be incomplete; no delivery retry');
             throw new Error('Collection cycle could not complete; no automatic retry');
           } finally {
             active = false;
           }
         }
       );
+      scheduleDispatch(0);
       log('ready: hourly UTC collection scheduled');
     },
     stop(): Promise<void> {
       stopping = true;
-      stopPromise ??= boss.stop({
-        graceful: true,
-        timeout: COLLECTION_STOP_TIMEOUT_MS,
-        close: true,
-      });
+      clearTimeout(dispatchTimer);
+      stopPromise ??= Promise.all([
+        boss.stop({ graceful: true, timeout: COLLECTION_STOP_TIMEOUT_MS, close: true }),
+        dispatchPromise,
+      ]).then(() => {});
       return stopPromise;
     },
   };

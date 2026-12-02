@@ -7,16 +7,22 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { PgBoss, TestClock } from 'pg-boss';
-import { setCompanyEnabled } from '../companies/repository';
+import { hasPendingCompanySyncs, setCompanyEnabled } from '../companies/repository';
 import { connectDatabase } from '../db/core';
-import { collectionEmployers, collectionSearches } from '../db/schema';
+import {
+  collectionEmployers,
+  collectionProviderCooldowns,
+  collectionRequestBudget,
+  collectionSearches,
+} from '../db/schema';
 import { ProviderHttp } from './http';
 import { COLLECTION_QUEUE, createCollectionQueue } from './queue';
 import { runCollection } from './run';
 import { PostgresCollectionStore } from './store';
-import type { RunReport, SavedSearch } from './types';
+import type { CollectionTrigger, RunReport, SavedSearch } from './types';
 
 // Never load .env or accept a supplied database URL. Only this owned, labeled PG18 fixture is used.
 const owner = randomUUID();
@@ -118,8 +124,11 @@ function fixture(schema: string) {
     bosses.push(boss);
     return boss;
   };
-  const makeQueue = (boss: PgBoss, run: () => Promise<Pick<RunReport, 'status'>>) =>
-    createCollectionQueue({ boss, run, log: (message) => logs.push(message) });
+  const makeQueue = (
+    boss: PgBoss,
+    run: (trigger: CollectionTrigger) => Promise<Pick<RunReport, 'status'>>,
+    hasPendingSyncs: () => Promise<boolean> = async () => false
+  ) => createCollectionQueue({ boss, run, hasPendingSyncs, log: (message) => logs.push(message) });
   const advance = async (hour: number, minute = 0) => {
     await clock.setTime(
       `2030-01-01T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:10Z`
@@ -147,21 +156,21 @@ async function waitForState(boss: PgBoss, id: string, state: string) {
 }
 
 test(
-  'real pg-boss persists one hourly UTC schedule and globally deduplicates active work',
+  'one active pg-boss delivery globally; pending hourly work takes priority without replacing a wake',
   { timeout: 30_000 },
   async () => {
     const f = fixture('pgboss_schedule_test');
     const first = f.makeBoss();
     const second = f.makeBoss();
-    let executions = 0;
+    const executions: CollectionTrigger[] = [];
     let active = 0;
     let maxActive = 0;
     let release!: () => void;
     const pending = new Promise<void>((done) => {
       release = done;
     });
-    const run = async () => {
-      executions += 1;
+    const run = async (trigger: CollectionTrigger) => {
+      executions.push(trigger);
       active += 1;
       maxActive = Math.max(maxActive, active);
       await pending;
@@ -171,6 +180,11 @@ test(
     const one = f.makeQueue(first, run);
     const two = f.makeQueue(second, run);
     try {
+      const legacy = 'kyu-collection';
+      await first.start();
+      await first.createQueue(legacy, { policy: 'exclusive' });
+      await first.schedule(legacy, '0 * * * *');
+      const legacyJob = await first.send(legacy, null);
       await one.start();
       await two.start();
       await f.clock.tick(3000);
@@ -181,38 +195,61 @@ test(
       assert.equal(schedules[0].options?.missed, 'skip');
       assert.equal(schedules[0].options?.retryLimit, 0);
       assert.equal(schedules[0].options?.expireInSeconds, 1800);
-      assert.equal((await first.getQueue(COLLECTION_QUEUE))?.policy, 'exclusive');
+      assert.equal((await first.getQueue(COLLECTION_QUEUE))?.policy, 'singleton');
+      assert.equal((await first.getSchedules(legacy)).length, 0);
+      assert.deepEqual(
+        (await first.findJobs(legacy)).map((job) => job.id),
+        [legacyJob]
+      );
       assert.equal((await first.findJobs(COLLECTION_QUEUE)).length, 0);
-      assert.equal(executions, 0);
-      await f.advance(13);
-      await waitFor(async () => executions === 1, 'Scheduled fixture handler did not execute');
+      assert.equal(executions.length, 0);
+      const wake = { name: COLLECTION_QUEUE, options: { singletonKey: 'collection' } };
+      await first.upsert(wake);
+      await f.clock.tick(3000);
+      await waitFor(async () => executions.length === 1, 'Enable wake did not execute');
       const [job] = await first.findJobs(COLLECTION_QUEUE);
       assert.equal(job.state, 'active');
-      assert.equal(job.data, null); // no company snapshot is stored in scheduled delivery
+      assert.equal(job.data, null);
       assert.equal(job.retryLimit, 0);
-      // Test-only duplicate insertion; runtime/startup/UI have no send path.
-      assert.equal(await second.send(COLLECTION_QUEUE, null), null);
-      assert.equal((await second.findJobs(COLLECTION_QUEUE)).length, 1);
-      assert.equal(maxActive, 1);
+      await Promise.all([first.upsert(wake), second.upsert(wake)]);
+      assert.equal((await second.findJobs(COLLECTION_QUEUE, { queued: true })).length, 1);
+      await f.advance(13);
+      const waiting = await second.findJobs(COLLECTION_QUEUE, { queued: true });
+      assert.equal(waiting.length, 2); // the hourly slot survived the active and waiting wakes
+      await second.upsert(wake);
+      const refreshed = await second.findJobs(COLLECTION_QUEUE, { queued: true });
+      assert.deepEqual(
+        refreshed.map(({ data, priority }) => ({ data, priority })),
+        waiting.map(({ data, priority }) => ({ data, priority }))
+      );
+      assert.deepEqual([...executions], ['enable']);
       release();
       await waitForState(first, job.id, 'completed');
+      await f.clock.tick(8000);
+      await waitFor(async () => executions.length === 3, 'Waiting deliveries did not drain');
+      assert.deepEqual([...executions], ['enable', 'hourly', 'enable']);
+      assert.equal(maxActive, 1);
       assert.deepEqual((await first.findJobs(COLLECTION_QUEUE, { id: job.id }))[0].output, {
         status: 'partial',
       });
       await one.stop();
       await two.stop();
       const restarted = f.makeBoss();
-      const later = f.makeQueue(restarted, async () => {
-        executions += 1;
+      const later = f.makeQueue(restarted, async (trigger) => {
+        executions.push(trigger);
         return { status: 'success' };
       });
       await later.start();
       assert.equal((await restarted.getSchedules(COLLECTION_QUEUE)).length, 1);
-      assert.equal((await restarted.findJobs(COLLECTION_QUEUE)).length, 1);
-      assert.equal(executions, 1);
+      assert.equal((await restarted.findJobs(COLLECTION_QUEUE)).length, 3);
+      assert.equal(executions.length, 3);
       await f.advance(14);
-      await waitFor(async () => executions === 2, 'Distinct next-hour cycle did not execute');
-      assert.equal((await restarted.findJobs(COLLECTION_QUEUE)).length, 2);
+      await waitFor(
+        async () => executions.length === 4,
+        'Distinct next-hour cycle did not execute'
+      );
+      assert.equal(executions[3], 'hourly');
+      assert.equal((await restarted.findJobs(COLLECTION_QUEUE)).length, 4);
       await later.stop();
     } finally {
       release();
@@ -223,12 +260,17 @@ test(
 );
 
 test(
-  'scheduled handler reads current database permission; no enabled or newly disabled companies make no requests',
+  'durable enable wakes target only pending companies and stop at filter, permission and cooldown gates',
   { timeout: 30_000 },
   async () => {
     const f = fixture('pgboss_selection_test');
-    await connection.db.update(collectionEmployers).set({ enabled: false });
+    await connection.db.update(collectionEmployers).set({ enabled: false, syncRequestedAt: null });
     await connection.db.delete(collectionSearches);
+    await connection.db.delete(collectionRequestBudget);
+    await connection.db
+      .update(collectionEmployers)
+      .set({ enabled: true })
+      .where(eq(collectionEmployers.source, 'ashby:linear'));
     const search: SavedSearch = {
       id: 'queue-fixture',
       name: 'Queue fixture',
@@ -240,67 +282,113 @@ test(
       workArrangements: [],
       allowUnknownWorkArrangement: false,
     };
-    await connection.db.insert(collectionSearches).values({ id: search.id, config: search });
     const requests: string[] = [];
     const reports: RunReport[] = [];
     const boss = f.makeBoss();
-    const queue = f.makeQueue(boss, async () => {
-      const report = await runCollection(
-        new PostgresCollectionStore(connection.db, connection.client),
-        {
-          now: () => new Date(f.clock.now()),
-          http: new ProviderHttp({
-            // Never call global fetch; even the enabled company's response is an in-memory fixture.
-            fetch: async (url) => {
-              requests.push(String(url));
-              assert.equal(
-                String(url),
-                'https://api.ashbyhq.com/posting-api/job-board/ashby?includeCompensation=true'
-              );
-              return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
-            },
-          }),
-        }
+    const queue = f.makeQueue(
+      boss,
+      async (trigger) => {
+        const report = await runCollection(
+          new PostgresCollectionStore(connection.db, connection.client),
+          {
+            trigger,
+            now: () => new Date(f.clock.now()),
+            http: new ProviderHttp({
+              sleep: async () => {},
+              fetch: async (url) => {
+                requests.push(String(url));
+                return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
+              },
+            }),
+          }
+        );
+        reports.push(report);
+        return report;
+      },
+      () => hasPendingCompanySyncs(connection.db)
+    );
+    const source = 'ashby:ashby';
+    const enable = (enabled: boolean) => setCompanyEnabled(connection.db, source, enabled);
+    const waitForWake = () =>
+      waitFor(
+        async () => (await boss.findJobs(COLLECTION_QUEUE, { queued: true })).length === 1,
+        'Durable pending request did not queue a wake'
       );
-      reports.push(report);
-      return report;
-    });
-    try {
-      await queue.start();
-      await f.advance(13);
-      await waitFor(async () => reports.length === 1, 'No-op database cycle did not finish');
-      assert.equal(reports[0].status, 'skipped');
-      assert.equal(requests.length, 0);
-      await setCompanyEnabled(connection.db, 'ashby:ashby', true);
+    const finish = async (count: number) => {
       await f.clock.tick(5000);
-      assert.equal(reports.length, 1); // enablement does not enqueue
+      await waitFor(async () => reports.length === count, 'Collection delivery did not finish');
+      return reports[count - 1];
+    };
+    try {
+      await enable(true); // Persist the request before the worker starts.
+      await queue.start();
+      await waitForWake();
+      const noFilters = await finish(1);
+      assert.equal(noFilters.trigger, 'enable');
+      assert.equal(noFilters.status, 'skipped');
+      assert.equal(noFilters.message, 'No enabled role/location filters');
+      assert.equal(await hasPendingCompanySyncs(connection.db), false);
+      assert.equal(requests.length, 0);
+
+      await connection.db.insert(collectionSearches).values({ id: search.id, config: search });
       await boss.pauseQueue(COLLECTION_QUEUE);
-      await f.advance(14);
-      const queued = await boss.findJobs(COLLECTION_QUEUE);
-      assert.equal(queued.filter((job) => job.state === 'created').length, 1);
-      await setCompanyEnabled(connection.db, 'ashby:ashby', false);
+      await enable(false);
+      await enable(true);
+      await waitForWake();
+      await enable(false);
       await boss.resumeQueue(COLLECTION_QUEUE);
-      await f.clock.tick(3000);
-      await waitFor(
-        async () => reports.length === 2,
-        'Disabled-before-execution cycle did not finish'
-      );
-      assert.equal(reports[1].status, 'skipped');
+      const disabled = await finish(2);
+      assert.equal(disabled.status, 'skipped');
+      assert.equal(disabled.sources.length, 0);
       assert.equal(requests.length, 0);
-      await setCompanyEnabled(connection.db, 'ashby:ashby', true);
-      await f.clock.tick(3000);
+
+      await connection.db.insert(collectionProviderCooldowns).values({
+        provider: 'ashby',
+        blockedUntil: new Date(f.clock.now() + 30_000),
+      });
+      await enable(true);
+      await waitForWake();
+      const cooled = await finish(3);
+      assert.equal(cooled.sources[0].status, 'skipped');
+      assert.match(cooled.sources[0].message ?? '', /cooldown active/);
+      assert.deepEqual(await connection.db.select().from(collectionRequestBudget), []);
+      assert.equal(await hasPendingCompanySyncs(connection.db), false);
       assert.equal(requests.length, 0);
-      await f.advance(15);
-      await waitFor(
-        async () => reports.length === 3,
-        'Enabled next-cycle collection did not finish'
-      );
-      assert.equal(reports[2].status, 'success');
+
+      await f.advance(13);
+      const hourly = await finish(4);
+      assert.equal(hourly.trigger, 'hourly');
+      assert.equal(hourly.status, 'success');
       assert.deepEqual(
-        reports[2].sources.map((source) => source.source),
-        ['ashby:ashby']
+        hourly.sources.map((entry) => entry.source),
+        [source, 'ashby:linear']
       );
-      assert.equal(requests.length, 1);
+      assert.equal(requests.length, 2);
+      const [hourlyBudget] = await connection.db.select().from(collectionRequestBudget);
+
+      await boss.pauseQueue(COLLECTION_QUEUE);
+      await enable(false);
+      await enable(true);
+      await waitForWake();
+      await enable(true);
+      await enable(false);
+      await enable(true);
+      await boss.resumeQueue(COLLECTION_QUEUE);
+      const targeted = await finish(5);
+      assert.equal(targeted.trigger, 'enable');
+      assert.equal(targeted.status, 'success');
+      assert.deepEqual(
+        targeted.sources.map((entry) => entry.source),
+        [source]
+      );
+      assert.deepEqual(requests.slice(2), [
+        'https://api.ashbyhq.com/posting-api/job-board/ashby?includeCompensation=true',
+      ]);
+      assert.equal(await hasPendingCompanySyncs(connection.db), false);
+      const [budget] = await connection.db.select().from(collectionRequestBudget);
+      const sameHour = budget.hourStartedAt.getTime() === hourlyBudget.hourStartedAt.getTime();
+      assert.equal(budget.attempts, sameHour ? hourlyBudget.attempts + 1 : 1);
+      assert.equal(budget.enableAttempts, 1);
     } finally {
       await queue.stop();
     }

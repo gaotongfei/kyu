@@ -608,7 +608,7 @@ describe('JobCatalog', () => {
     );
     expect(screen.getByRole('link', { name: /^companies$/ })).toHaveAttribute('href', '/companies');
     expect(container).not.toHaveTextContent(/yarn collect|local configuration/);
-    expect(screen.getByText('Not collected yet.')).toBeInTheDocument();
+    expect(screen.getByText('No hourly refresh yet.')).toBeInTheDocument();
     expect(container.querySelector('details')).toBeNull();
     expect(screen.getByText('Showing 0–0 of 0 · Page 1 of 1')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Next page' })).not.toBeInTheDocument();

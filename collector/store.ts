@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, gte, inArray, notInArray, sql } from 'drizzle-orm';
-import { isCompanyEnabled, loadCollectionConfig } from '../companies/repository';
+import {
+  claimPendingCompanySyncs,
+  isCompanyEnabled,
+  loadCollectionConfig,
+} from '../companies/repository';
 import type { Database, DatabaseClient } from '../db/core';
 import {
   collectionBoards,
@@ -129,6 +133,7 @@ function reportSnapshot(report: RunReport): RunReport {
     startedAt: report.startedAt,
     finishedAt: report.finishedAt,
     status: report.status,
+    ...(report.trigger === undefined ? {} : { trigger: report.trigger }),
     ...(report.message === undefined ? {} : { message: safeMessage(report.message) ?? undefined }),
     ...(report.requests === undefined
       ? {}
@@ -258,10 +263,25 @@ export class PostgresCollectionStore implements CollectionStore {
     });
   }
 
-  async loadConfig(): Promise<CollectionConfig> {
+  private async startupTransaction<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
+    await this.assertLock();
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${STARTUP_LOCK}::bigint)`);
+      await this.assertLock();
+      return work(tx);
+    });
+  }
+
+  async claimPendingSyncs(): Promise<string[]> {
+    return safely('Pending company syncs could not be claimed', () =>
+      this.startupTransaction(claimPendingCompanySyncs)
+    );
+  }
+
+  async loadConfig(sources?: string[]): Promise<CollectionConfig> {
     await this.assertLock();
     return safely('Database collection configuration could not be verified', () =>
-      loadCollectionConfig(this.db)
+      loadCollectionConfig(this.db, sources)
     );
   }
 
@@ -366,11 +386,8 @@ export class PostgresCollectionStore implements CollectionStore {
       report.status === 'running' && report.finishedAt === null,
       'A new collector run must be running'
     );
-    await this.assertLock();
     await safely('Collector run could not be started', () =>
-      this.db.transaction(async (tx) => {
-        await tx.execute(sql`select pg_advisory_xact_lock(${STARTUP_LOCK}::bigint)`);
-        await this.assertLock();
+      this.startupTransaction(async (tx) => {
         const interrupted = await tx
           .select({ id: collectionRuns.id, report: collectionRuns.report })
           .from(collectionRuns)

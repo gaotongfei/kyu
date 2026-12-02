@@ -12,7 +12,8 @@ import type {
 export interface CollectionStore {
   acquireLock(): Promise<() => Promise<void>>;
   assertLock(): Promise<void>;
-  loadConfig(): Promise<CollectionConfig>;
+  claimPendingSyncs(): Promise<string[]>;
+  loadConfig(sources?: string[]): Promise<CollectionConfig>;
   isBoardEnabled(source: string): Promise<boolean>;
   reserveBoardAttempt(
     source: string,

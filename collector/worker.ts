@@ -1,6 +1,6 @@
 import { loadEnvConfig } from '@next/env';
 import { createCollectionQueue, type CollectionBoss } from './queue';
-import type { RunReport } from './types';
+import type { CollectionTrigger, RunReport } from './types';
 
 // The supervisor treats only this exit code as an intentionally unavailable worker.
 const DATABASE_UNAVAILABLE_EXIT_CODE = 78;
@@ -8,18 +8,25 @@ const SHUTDOWN_DEADLINE_MS = 40_000;
 
 interface WorkerResources {
   boss: CollectionBoss;
-  run: () => Promise<Pick<RunReport, 'status'>>;
+  run: (trigger: CollectionTrigger) => Promise<Pick<RunReport, 'status'>>;
+  hasPendingSyncs: () => Promise<boolean>;
   close: () => Promise<void>;
 }
 
 async function createResources(databaseUrl: string): Promise<WorkerResources> {
-  const [{ PgBoss }, { connectDatabase }, { runCollection }, { PostgresCollectionStore }] =
-    await Promise.all([
-      import('pg-boss'),
-      import('../db/core'),
-      import('./run'),
-      import('./store'),
-    ]);
+  const [
+    { PgBoss },
+    { connectDatabase },
+    { hasPendingCompanySyncs },
+    { runCollection },
+    { PostgresCollectionStore },
+  ] = await Promise.all([
+    import('pg-boss'),
+    import('../db/core'),
+    import('../companies/repository'),
+    import('./run'),
+    import('./store'),
+  ]);
   const boss = new PgBoss({
     connectionString: databaseUrl,
     schema: 'pgboss',
@@ -32,7 +39,8 @@ async function createResources(databaseUrl: string): Promise<WorkerResources> {
   const { db, client } = connectDatabase(databaseUrl);
   return {
     boss,
-    run: () => runCollection(new PostgresCollectionStore(db, client)),
+    run: (trigger) => runCollection(new PostgresCollectionStore(db, client), { trigger }),
+    hasPendingSyncs: () => hasPendingCompanySyncs(db),
     close: () => client.end({ timeout: 5 }),
   };
 }
@@ -51,7 +59,7 @@ export async function startCollectionWorker(options: {
     return null;
   }
   const resources = await (options.resources ?? createResources)(options.databaseUrl);
-  const queue = createCollectionQueue({ boss: resources.boss, run: resources.run, log });
+  const queue = createCollectionQueue({ ...resources, log });
   let stopPromise: Promise<void> | undefined;
   const stop = () => {
     stopPromise ??= (async () => {
