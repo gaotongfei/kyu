@@ -261,6 +261,49 @@ test(
 );
 
 test(
+  'an enable wake leaves requests unclaimed when a waiting hourly delivery is row-locked',
+  { timeout: 30_000 },
+  async () => {
+    const f = fixture('pgboss_priority_lock_test');
+    const boss = f.makeBoss();
+    const executions: CollectionTrigger[] = [];
+    const queue = f.makeQueue(boss, async (trigger) => {
+      executions.push(trigger);
+      return { status: 'success' };
+    });
+    try {
+      await queue.start();
+      await boss.pauseQueue(COLLECTION_QUEUE);
+      const wake = await boss.upsert({
+        name: COLLECTION_QUEUE,
+        options: { singletonKey: 'collection' },
+      });
+      await f.advance(13);
+      const [hourly] = await boss.findJobs(COLLECTION_QUEUE, {
+        queued: true,
+        data: { trigger: 'hourly' },
+      });
+      assert.ok(hourly);
+      await connection.client.begin(async (tx) => {
+        // pg-boss's wake upsert can lock this same row while a worker fetch skips locked jobs.
+        await tx`select id from pgboss_priority_lock_test.job where name = ${COLLECTION_QUEUE} and id = ${hourly.id} for update`;
+        await boss.resumeQueue(COLLECTION_QUEUE);
+        await f.clock.tick(5000);
+        await waitForState(boss, wake.jobs[0], 'completed');
+        const [skipped] = await boss.findJobs(COLLECTION_QUEUE, { id: wake.jobs[0] });
+        assert.deepEqual(skipped.output, { status: 'skipped' });
+        assert.equal(executions.length, 0);
+      });
+      await f.clock.tick(5000);
+      await waitForState(boss, hourly.id, 'completed');
+      assert.deepEqual([...executions], ['hourly']);
+    } finally {
+      await queue.stop();
+    }
+  }
+);
+
+test(
   'enable wakes and hourly runs retain unfiltered jobs and still honor pending scope, permission and cooldowns',
   { timeout: 30_000 },
   async () => {

@@ -38,6 +38,7 @@ class FakeBoss extends EventEmitter implements CollectionBoss {
     return 'worker-fixture';
   });
   upsert = jest.fn(async (_request: UpdateRequest) => {});
+  findJobs = jest.fn<Promise<object[]>, []>(async () => []);
   stop = jest.fn(async (_options: StopOptions) => {});
 }
 
@@ -135,6 +136,22 @@ describe('automatic collection queue', () => {
     await queue.stop();
     await jest.advanceTimersByTimeAsync(4000);
     expect(boss.upsert).toHaveBeenCalledTimes(2);
+  });
+
+  test('a wake skips claiming company requests when an hourly run is still queued', async () => {
+    const { boss, queue, run } = fixture();
+    await queue.start();
+    boss.findJobs.mockResolvedValueOnce([{ id: 'waiting-hourly' }]);
+    await expect(boss.handler!([job(null)])).resolves.toEqual({ status: 'skipped' });
+    expect(run).not.toHaveBeenCalled();
+    expect(boss.findJobs).toHaveBeenCalledWith(COLLECTION_QUEUE, {
+      queued: true,
+      data: { trigger: 'hourly' },
+      limit: 1,
+    });
+    await expect(boss.handler!([job()])).resolves.toEqual({ status: 'success' });
+    await expect(boss.handler!([job(null)])).resolves.toEqual({ status: 'success' });
+    expect(run.mock.calls).toEqual([['hourly'], ['enable']]);
   });
 
   test('refuses concurrent handlers, oversized batches and aborted claims', async () => {

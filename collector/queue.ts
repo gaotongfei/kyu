@@ -1,4 +1,5 @@
 import type {
+  FindJobsOptions,
   Job,
   Queue,
   QueueOptions,
@@ -41,6 +42,7 @@ export interface CollectionBoss {
   ): Promise<void>;
   unschedule(name: string): Promise<void>;
   upsert(request: UpdateRequest): Promise<unknown>;
+  findJobs(name: string, options: FindJobsOptions): Promise<unknown[]>;
   work(
     name: string,
     options: WorkOptions,
@@ -123,6 +125,13 @@ export function createCollectionQueue(options: {
             const { data } = jobs[0];
             if (data !== null && (!('trigger' in data) || data.trigger !== 'hourly')) {
               throw new Error('Invalid collection job');
+            }
+            if (
+              data === null &&
+              (await boss.findJobs(COLLECTION_QUEUE, { queued: true, data: hourlyJob, limit: 1 }))
+                .length > 0
+            ) {
+              return { status: 'skipped' };
             }
             const report = await run(data === null ? 'enable' : 'hourly');
             log(`cycle-${report.status}`);

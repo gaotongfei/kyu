@@ -32,7 +32,9 @@ Reports record the trigger, attempted/maximum requests, source status/completene
 
 Development collection history has been consolidated into one fresh baseline. Databases that applied the discarded collection migrations require an **explicit reset/rebuild**; applying the new history over them is not a safe upgrade. Preserve any wanted data before resetting and identify the exact workspace-owned target. No other workspace/shared database is reset automatically. The initial resume migration stays unchanged.
 
-For an installation already on the consolidated baseline, stop the old worker, apply the additive enable-sync migration, then start the new app. Do not run old and new collector versions together. Startup replaces the old queue's hourly schedule without deleting its history. For code rollback, stop the new worker and unschedule `kyu-collection-v2` using pg-boss before starting the old worker, which restores `kyu-collection`'s schedule. Leave the additive Drizzle schema in place.
+For an installation already on the consolidated baseline, stop the old worker and apply the additive enable-sync migration. Start the new app no earlier than the next UTC clock hour after the old worker stopped. The old worker's attempts are not counted in the new persistent allowance; running the versions together or in the same UTC hour can exceed the cap. Startup replaces the old schedule without deleting queue history.
+
+For code rollback, stop the new worker, leave the additive Drizzle schema in place, and unschedule `kyu-collection-v2` using pg-boss. Wait until the next UTC clock hour after the new worker stopped before starting the old worker, which restores the `kyu-collection` schedule.
 
 [DIRECTORY.md](DIRECTORY.md) owns future reviewed directory migrations, matching fields and upstream attribution. Seed files are not runtime configuration. Updates add new companies disabled, preserve unchanged permissions/attempt timestamps, and retire removals without purging job history. Reintroduced companies start disabled. Filter seeds never overwrite database edits; missing filter seeds do not remove database rows.
 
