@@ -144,7 +144,7 @@ test('retains independent successes and reports failures without leaking secrets
   expect(release).toHaveBeenCalledTimes(1);
 });
 
-test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
+test.each(['no companies', 'all disabled'])(
   '%s is an explicit no-op without provider calls or catalog pruning',
   async (scenario) => {
     const { store, config, release } = fixtureStore();
@@ -156,12 +156,6 @@ test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
         board.enabled = false;
       });
     }
-    if (scenario === 'no filters') {
-      config.searches = [];
-    }
-    if (scenario === 'disabled filters') {
-      config.searches[0].enabled = false;
-    }
     const fetcher = jest.fn();
     const report = await runCollection(store, { http: http(fetcher) });
     expect(report).toMatchObject({ status: 'skipped', sources: [], requests: { attempted: 0 } });
@@ -172,6 +166,24 @@ test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
     expect(store.ledger).not.toHaveBeenCalled();
     expect(store.loadConfig).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalled();
+  }
+);
+
+test.each(['hourly', 'enable'] as const)(
+  '%s collection works without an enabled filter',
+  async (trigger) => {
+    const { store, config } = fixtureStore();
+    config.searches = trigger === 'hourly' ? [] : [{ ...search, enabled: false }];
+    config.boards = config.boards.slice(0, 1);
+    store.claimPendingSyncs.mockResolvedValue(['ashby:ashby']);
+    const fetcher = jest.fn(async () => new Response(JSON.stringify(ashby)));
+    const report = await runCollection(store, { trigger, http: http(fetcher) });
+    expect(report.status).toBe('success');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(store.persistSource).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ title: 'Software Engineer' })]),
+      expect.objectContaining({ source: 'ashby:ashby', searches: config.searches })
+    );
   }
 );
 

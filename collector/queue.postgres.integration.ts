@@ -14,6 +14,7 @@ import { hasPendingCompanySyncs, setCompanyEnabled } from '../companies/reposito
 import { connectDatabase } from '../db/core';
 import {
   collectionEmployers,
+  collectionJobs,
   collectionProviderCooldowns,
   collectionRequestBudget,
   collectionSearches,
@@ -260,7 +261,7 @@ test(
 );
 
 test(
-  'durable enable wakes target only pending companies and stop at filter, permission and cooldown gates',
+  'enable wakes and hourly runs retain unfiltered jobs and still honor pending scope, permission and cooldowns',
   { timeout: 30_000 },
   async () => {
     const f = fixture('pgboss_selection_test');
@@ -274,7 +275,7 @@ test(
     const search: SavedSearch = {
       id: 'queue-fixture',
       name: 'Queue fixture',
-      enabled: true,
+      enabled: false,
       titlePhrases: ['software engineer'],
       countries: [],
       locationPhrases: [],
@@ -297,7 +298,12 @@ test(
               sleep: async () => {},
               fetch: async (url) => {
                 requests.push(String(url));
-                return new Response(JSON.stringify({ apiVersion: '1', jobs: [] }));
+                return new Response(
+                  JSON.stringify({
+                    apiVersion: '1',
+                    jobs: [{ id: 'fixture-marketing', title: 'Marketing Manager', isListed: true }],
+                  })
+                );
               },
             }),
           }
@@ -325,10 +331,17 @@ test(
       await waitForWake();
       const noFilters = await finish(1);
       assert.equal(noFilters.trigger, 'enable');
-      assert.equal(noFilters.status, 'skipped');
-      assert.equal(noFilters.message, 'No enabled role/location filters');
+      assert.equal(noFilters.status, 'success');
+      assert.deepEqual(
+        noFilters.sources.map(({ source, retained }) => ({ source, retained })),
+        [{ source, retained: 1 }]
+      );
       assert.equal(await hasPendingCompanySyncs(connection.db), false);
-      assert.equal(requests.length, 0);
+      assert.equal(requests.length, 1);
+      const [retained] = await connection.db.select().from(collectionJobs);
+      assert.equal(retained.title, 'Marketing Manager');
+      assert.deepEqual(retained.matchedSearchIds, []);
+      const firstBudget = await connection.db.select().from(collectionRequestBudget);
 
       await connection.db.insert(collectionSearches).values({ id: search.id, config: search });
       await boss.pauseQueue(COLLECTION_QUEUE);
@@ -340,7 +353,7 @@ test(
       const disabled = await finish(2);
       assert.equal(disabled.status, 'skipped');
       assert.equal(disabled.sources.length, 0);
-      assert.equal(requests.length, 0);
+      assert.equal(requests.length, 1);
 
       await connection.db.insert(collectionProviderCooldowns).values({
         provider: 'ashby',
@@ -351,9 +364,9 @@ test(
       const cooled = await finish(3);
       assert.equal(cooled.sources[0].status, 'skipped');
       assert.match(cooled.sources[0].message ?? '', /cooldown active/);
-      assert.deepEqual(await connection.db.select().from(collectionRequestBudget), []);
+      assert.deepEqual(await connection.db.select().from(collectionRequestBudget), firstBudget);
       assert.equal(await hasPendingCompanySyncs(connection.db), false);
-      assert.equal(requests.length, 0);
+      assert.equal(requests.length, 1);
 
       await f.advance(13);
       const hourly = await finish(4);
@@ -361,9 +374,13 @@ test(
       assert.equal(hourly.status, 'success');
       assert.deepEqual(
         hourly.sources.map((entry) => entry.source),
-        [source, 'ashby:linear']
+        ['ashby:linear', source]
       );
-      assert.equal(requests.length, 2);
+      assert.deepEqual(
+        hourly.sources.map((entry) => entry.retained),
+        [1, 1]
+      );
+      assert.equal(requests.length, 3);
       const [hourlyBudget] = await connection.db.select().from(collectionRequestBudget);
 
       await boss.pauseQueue(COLLECTION_QUEUE);
@@ -381,14 +398,14 @@ test(
         targeted.sources.map((entry) => entry.source),
         [source]
       );
-      assert.deepEqual(requests.slice(2), [
+      assert.deepEqual(requests.slice(3), [
         'https://api.ashbyhq.com/posting-api/job-board/ashby?includeCompensation=true',
       ]);
       assert.equal(await hasPendingCompanySyncs(connection.db), false);
       const [budget] = await connection.db.select().from(collectionRequestBudget);
       const sameHour = budget.hourStartedAt.getTime() === hourlyBudget.hourStartedAt.getTime();
       assert.equal(budget.attempts, sameHour ? hourlyBudget.attempts + 1 : 1);
-      assert.equal(budget.enableAttempts, 1);
+      assert.equal(budget.enableAttempts, sameHour ? hourlyBudget.enableAttempts + 1 : 1);
     } finally {
       await queue.stop();
     }

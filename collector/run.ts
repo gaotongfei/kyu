@@ -67,9 +67,9 @@ export async function runCollection(
     await store.startRun(report, config);
     started = true;
     const boards = config.boards.filter((board) => board.enabled);
-    if (!boards.length || !config.searches.some((search) => search.enabled)) {
+    if (!boards.length) {
       report.status = 'skipped';
-      report.message = !boards.length ? 'No enabled companies' : 'No enabled role/location filters';
+      report.message = 'No enabled companies';
     } else {
       if (trigger === 'hourly') {
         report.removedOutOfScope = await store.prune(config.searches);

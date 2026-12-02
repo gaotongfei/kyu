@@ -452,6 +452,9 @@ export class PostgresCollectionStore implements CollectionStore {
   }
 
   async prune(searches: SavedSearch[]): Promise<number> {
+    if (!searches.some((search) => search.enabled)) {
+      return 0;
+    }
     return safely('Collector catalog could not be pruned', () =>
       this.transaction(async (tx) => {
         const jobs = await tx
@@ -489,6 +492,8 @@ export class PostgresCollectionStore implements CollectionStore {
     }
   ): Promise<{ retained: number; deactivated: number; complete: boolean }> {
     const provider = sourceProvider(options.source);
+    const mustMatchFilter =
+      provider === 'hirebase' || options.searches.some((search) => search.enabled);
     const observedAt = validDate(options.observedAt);
     const seen = new Set<string>();
     for (const job of jobs) {
@@ -541,7 +546,7 @@ export class PostgresCollectionStore implements CollectionStore {
                 }
               : incoming;
           const matches = matchedSearchIds(payload, options.searches);
-          if (suppressed.has(payload.sourceJobId) || !matches.length) {
+          if (suppressed.has(payload.sourceJobId) || (mustMatchFilter && !matches.length)) {
             if (old) {
               await clearJob(tx, options.source, payload.sourceJobId);
             }
