@@ -18,7 +18,8 @@ it('ships fixed initial SQL matching exactly the seven disabled employers and th
   const migrations = journal.entries.map(({ tag }) =>
     readFileSync(join(__dirname, `../db/migrations/${tag}.sql`), 'utf8')
   );
-  expect(migrations.some((migration) => migration.endsWith(sql))).toBe(true);
+  const baseline = sql.replace(', "sync_requested_at" = NULL', '');
+  expect(migrations.some((migration) => migration.endsWith(baseline))).toBe(true);
   expect(sql.match(/::jsonb, false, false/g)).toHaveLength(7);
   expect(sql.match(/"enabled":false/g)).toHaveLength(3);
   expect(sql).not.toContain('collection_boards');
@@ -56,7 +57,7 @@ it('quotes apostrophes and JSON backslashes without interpolating SQL identifier
 it('updates metadata while preserving active choices, disabling re-additions, and retiring only absences', () => {
   const sql = directorySeedSql({ boards: [config.boards[0]], searches: config.searches });
   expect(sql).toContain(
-    'UPDATE "collection_employers" SET "retired" = true, "enabled" = false WHERE "source" NOT IN (E\'ashby:ashby\');'
+    'UPDATE "collection_employers" SET "retired" = true, "enabled" = false, "sync_requested_at" = NULL WHERE "source" NOT IN (E\'ashby:ashby\');'
   );
   expect(sql).toContain('"board" = EXCLUDED."board"');
   expect(sql).toContain(
@@ -70,7 +71,7 @@ it('updates metadata while preserving active choices, disabling re-additions, an
 it('makes an empty seed an explicit retirement of every employer, without deleting saved filters', () => {
   expect(directorySeedSql({ boards: [], searches: [] })).toBe(
     '-- Complete reviewed directory; retire removals without touching jobs or observed outcomes.\n' +
-      'UPDATE "collection_employers" SET "retired" = true, "enabled" = false;\n'
+      'UPDATE "collection_employers" SET "retired" = true, "enabled" = false, "sync_requested_at" = NULL;\n'
   );
 });
 

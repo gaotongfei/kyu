@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { collectBoard } from './boards';
 import { boardKey } from './config';
-import { COLLECTION_REQUEST_LIMIT, CollectionStopped, ProviderError, ProviderHttp } from './http';
+import { CollectionStopped, ProviderError, ProviderHttp } from './http';
+import { COLLECTION_REQUEST_LIMIT } from './limits';
 import type { CollectionStore } from './store-contract';
 import type { RunReport, SourceResult } from './types';
 
@@ -29,6 +30,7 @@ export async function runCollection(
   }
   const now = options.now ?? (() => new Date());
   const http = (options.http ?? new ProviderHttp()).forBoards({
+    paceFirst: true,
     onCooldown: (host, until) =>
       store.deferProvider(host === 'api.ashbyhq.com' ? 'ashby' : 'greenhouse', until),
   });
@@ -71,10 +73,14 @@ export async function runCollection(
             if (availableAt && availableAt.getTime() > now().getTime()) {
               throw new CollectionStopped('Provider cooldown active; collection requests skipped');
             }
-            if (!(await store.noteBoardAttempt(source, now()))) {
+            const reservation = await store.reserveBoardAttempt(source, now(), 'hourly');
+            if (reservation === 'disabled') {
               throw new CollectionStopped(
                 'Company disabled or retired; remaining requests skipped'
               );
+            }
+            if (reservation === 'limited') {
+              throw new CollectionStopped('Hourly request allowance reached; requests skipped');
             }
           });
           const result = await collectBoard(board, guarded, {

@@ -36,10 +36,10 @@ function fixtureStore(config = fixtureConfig()) {
       ReturnType<CollectionStore['isBoardEnabled']>,
       Parameters<CollectionStore['isBoardEnabled']>
     >(async () => true),
-    noteBoardAttempt: jest.fn<
-      ReturnType<CollectionStore['noteBoardAttempt']>,
-      Parameters<CollectionStore['noteBoardAttempt']>
-    >(async (source) => store.isBoardEnabled(source)),
+    reserveBoardAttempt: jest.fn<
+      ReturnType<CollectionStore['reserveBoardAttempt']>,
+      Parameters<CollectionStore['reserveBoardAttempt']>
+    >(async (source) => ((await store.isBoardEnabled(source)) ? 'allowed' : 'disabled')),
     providerAvailableAt: jest.fn<
       ReturnType<CollectionStore['providerAvailableAt']>,
       Parameters<CollectionStore['providerAvailableAt']>
@@ -90,8 +90,10 @@ function http(fetcher: typeof fetch, onSleep?: () => void) {
   return new ProviderHttp({
     fetch: fetcher,
     sleep: async (ms) => {
+      if (clock > 0) {
+        onSleep?.();
+      }
       clock += ms;
-      onSleep?.();
     },
     now: () => clock,
   });
@@ -331,7 +333,11 @@ test('persisted cooldowns skip one provider without consuming attempts or stoppi
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(report.requests?.attempted).toBe(1);
   expect(report.sources.map((source) => source.status)).toEqual(['skipped', 'success']);
-  expect(store.noteBoardAttempt).not.toHaveBeenCalledWith('ashby:ashby', expect.any(Date));
+  expect(store.reserveBoardAttempt).not.toHaveBeenCalledWith(
+    'ashby:ashby',
+    expect.any(Date),
+    'hourly'
+  );
 });
 
 test('rejects invalid limits or overlapping collectors before side effects', async () => {

@@ -1,3 +1,5 @@
+import { COLLECTION_REQUEST_LIMIT } from './limits';
+
 export interface HttpReply {
   data: unknown;
   headers: Headers;
@@ -14,7 +16,6 @@ export class ProviderError extends Error {
   }
 }
 
-export const COLLECTION_REQUEST_LIMIT = 50;
 const COLLECTION_INTERVAL_MS = 1000;
 
 export class CollectionStopped extends ProviderError {}
@@ -22,6 +23,7 @@ export class CollectionStopped extends ProviderError {}
 type BoardPolicy = {
   attempts: number;
   lastStarted: number | null;
+  paceFirst: boolean;
   pausedHosts: Set<string>;
   tail: Promise<void>;
   onCooldown?: (host: string, until: Date) => Promise<void>;
@@ -78,11 +80,12 @@ export class ProviderHttp {
   }
 
   forBoards(
-    options: { onCooldown?: (host: string, until: Date) => Promise<void> } = {}
+    options: { onCooldown?: (host: string, until: Date) => Promise<void>; paceFirst?: boolean } = {}
   ): ProviderHttp {
     return new ProviderHttp(this.options(), {
       attempts: 0,
       lastStarted: null,
+      paceFirst: options.paceFirst ?? false,
       pausedHosts: new Set(),
       tail: Promise.resolve(),
       onCooldown: options.onCooldown,
@@ -152,6 +155,9 @@ export class ProviderHttp {
           if (delay > 0) {
             await this.sleep(delay);
           }
+        } else if (this.boardPolicy.paceFirst) {
+          await this.sleep(COLLECTION_INTERVAL_MS);
+          this.boardPolicy.paceFirst = false;
         }
       }
       await this.beforeRequest?.();

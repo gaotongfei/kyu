@@ -123,7 +123,12 @@ export async function setCompanyEnabled(
   }
   const updated = await db
     .update(collectionEmployers)
-    .set({ enabled })
+    .set({
+      enabled,
+      syncRequestedAt: enabled
+        ? sql`case when ${collectionEmployers.enabled} then ${collectionEmployers.syncRequestedAt} else clock_timestamp() end`
+        : null,
+    })
     .where(and(eq(collectionEmployers.source, source), eq(collectionEmployers.retired, false)))
     .returning({ source: collectionEmployers.source });
   if (!updated.length) {

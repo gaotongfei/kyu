@@ -1,5 +1,6 @@
 export type BoardProvider = 'ashby' | 'greenhouse';
 export type Provider = BoardProvider | 'hirebase';
+export type CollectionTrigger = 'hourly' | 'enable';
 export type WorkArrangement = 'remote' | 'hybrid' | 'onsite';
 
 export interface Board {

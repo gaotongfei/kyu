@@ -7,6 +7,7 @@ import {
   collectionEmployers,
   collectionProviderCooldowns,
   collectionJobs,
+  collectionRequestBudget,
   collectionReservations,
   collectionRuns,
   collectionSuppressions,
@@ -14,6 +15,7 @@ import {
 } from '../db/schema';
 import { boardKey } from './config';
 import type { UsageLedger } from './hirebase';
+import { COLLECTION_REQUEST_LIMIT, ENABLE_REQUEST_LIMIT } from './limits';
 import { locationText, matchedSearchIds } from './matching';
 import type { CollectionStore } from './store-contract';
 import type {
@@ -21,6 +23,7 @@ import type {
   BoardProvider,
   CollectedJob,
   CollectionConfig,
+  CollectionTrigger,
   RunReport,
   SavedSearch,
 } from './types';
@@ -269,14 +272,21 @@ export class PostgresCollectionStore implements CollectionStore {
     );
   }
 
-  async noteBoardAttempt(source: string, at: Date): Promise<boolean> {
+  async reserveBoardAttempt(
+    source: string,
+    at: Date,
+    trigger: CollectionTrigger
+  ): Promise<'allowed' | 'disabled' | 'limited'> {
     requireValue(sourceProvider(source) !== 'hirebase', 'Invalid board attempt source');
     const time = validDate(at);
+    const budget = collectionRequestBudget;
+    const enabledWork = trigger === 'enable' ? 1 : 0;
+    const newHour = sql`${budget.hourStartedAt} < excluded.hour_started_at`;
     return safely('Company attempt could not be recorded', () =>
       this.transaction(async (tx) => {
-        const updated = await tx
-          .update(collectionEmployers)
-          .set({ lastAttemptedAt: time })
+        const [employer] = await tx
+          .select({ source: collectionEmployers.source })
+          .from(collectionEmployers)
           .where(
             and(
               eq(collectionEmployers.source, source),
@@ -284,8 +294,38 @@ export class PostgresCollectionStore implements CollectionStore {
               eq(collectionEmployers.retired, false)
             )
           )
-          .returning({ source: collectionEmployers.source });
-        return updated.length === 1;
+          .for('update');
+        if (!employer) {
+          return 'disabled';
+        }
+        await this.assertLock();
+        const [reserved] = await tx
+          .insert(budget)
+          .values({
+            id: 1,
+            hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC')`,
+            attempts: 1,
+            enableAttempts: enabledWork,
+          })
+          .onConflictDoUpdate({
+            target: budget.id,
+            set: {
+              hourStartedAt: sql`greatest(${budget.hourStartedAt}, excluded.hour_started_at)`,
+              attempts: sql`case when ${newHour} then 1 else ${budget.attempts} + 1 end`,
+              enableAttempts: sql`case when ${newHour} then excluded.enable_attempts else ${budget.enableAttempts} + excluded.enable_attempts end`,
+            },
+            setWhere: sql`${newHour} or (${budget.attempts} < ${COLLECTION_REQUEST_LIMIT}
+              and ${budget.enableAttempts} + excluded.enable_attempts <= ${ENABLE_REQUEST_LIMIT})`,
+          })
+          .returning({ id: budget.id });
+        if (!reserved) {
+          return 'limited';
+        }
+        await tx
+          .update(collectionEmployers)
+          .set({ lastAttemptedAt: time })
+          .where(eq(collectionEmployers.source, source));
+        return 'allowed';
       })
     );
   }

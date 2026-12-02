@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import {
   isCompanyEnabled,
@@ -20,6 +20,7 @@ import {
   collectionSearches,
   collectionProviderCooldowns,
   collectionJobs,
+  collectionRequestBudget,
   collectionReservations,
   collectionRuns,
   collectionSuppressions,
@@ -232,6 +233,7 @@ beforeEach(async () => {
   await connection.db.delete(collectionSuppressions);
   await connection.db.delete(collectionUsage);
   await connection.db.delete(collectionProviderCooldowns);
+  await connection.db.delete(collectionRequestBudget);
   await connection.db.delete(collectionEmployers);
   await connection.db.delete(collectionSearches);
   await connection.client.unsafe(directorySeedSql(loadSeedConfig()));
@@ -247,7 +249,7 @@ test('editor-only database upgrades without changing resume data and migrations 
   assert.deepEqual(retained, preservedResume);
   const tables =
     await connection.client`select tablename from pg_tables where schemaname='public' and tablename like 'collection_%'`;
-  assert.equal(tables.length, 9);
+  assert.equal(tables.length, 10);
   const employers = await connection.db.select().from(collectionEmployers);
   assert.equal(employers.length, 7);
   assert(employers.every((entry) => !entry.enabled && !entry.retired));
@@ -503,6 +505,9 @@ test('capped automatic cycles rotate by persistent attempt time instead of starv
   const observed = new Set<string>();
   const perCycle: string[][] = [];
   for (let cycle = 0; cycle < 2; cycle += 1) {
+    await connection.db.update(collectionRequestBudget).set({
+      hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'`,
+    });
     let clock = 0;
     const requests: string[] = [];
     perCycle.push(requests);
@@ -528,6 +533,39 @@ test('capped automatic cycles rotate by persistent attempt time instead of starv
   }
   assert.equal(observed.size, 55);
   assert(perCycle[1].slice(0, 5).every((url) => !perCycle[0].includes(url)));
+});
+
+test('hourly and enable attempts share a persistent allowance without moving skipped boards', async () => {
+  await configureCollection(config);
+  const source = 'ashby:ashby';
+  assert.equal(await store.reserveBoardAttempt('ashby:missing', at(25), 'enable'), 'disabled');
+  assert.deepEqual(await connection.db.select().from(collectionRequestBudget), []);
+
+  for (let index = 0; index < 10; index += 1) {
+    assert.equal(await store.reserveBoardAttempt(source, at(25), 'enable'), 'allowed');
+  }
+  const successor = new PostgresCollectionStore(connection.db, connection.client);
+  assert.equal(await successor.reserveBoardAttempt(source, at(26), 'enable'), 'limited');
+  const [employer] = await connection.db
+    .select()
+    .from(collectionEmployers)
+    .where(eq(collectionEmployers.source, source));
+  assert.deepEqual(employer.lastAttemptedAt, at(25));
+  for (let index = 0; index < 40; index += 1) {
+    assert.equal(await successor.reserveBoardAttempt(source, at(25), 'hourly'), 'allowed');
+  }
+  assert.equal(await store.reserveBoardAttempt(source, at(26), 'hourly'), 'limited');
+  const [full] = await connection.db.select().from(collectionRequestBudget);
+  assert.equal(full.attempts, 50);
+  assert.equal(full.enableAttempts, 10);
+
+  await connection.db.update(collectionRequestBudget).set({
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'`,
+  });
+  assert.equal(await successor.reserveBoardAttempt(source, at(26), 'enable'), 'allowed');
+  const [reset] = await connection.db.select().from(collectionRequestBudget);
+  assert.equal(reset.attempts, 1);
+  assert.equal(reset.enableAttempts, 1);
 });
 
 test('Retry-After cooldowns survive the next cycle and cannot be shortened by another write', async () => {

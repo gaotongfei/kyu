@@ -1,5 +1,6 @@
 /** @jest-environment node */
-import { COLLECTION_REQUEST_LIMIT, mapBounded, ProviderHttp } from './http';
+import { mapBounded, ProviderHttp } from './http';
+import { COLLECTION_REQUEST_LIMIT } from './limits';
 
 const url = 'https://api.hirebase.org/v2/jobs/search';
 const reply = (data: unknown, status = 200, headers: Record<string, string> = {}) =>

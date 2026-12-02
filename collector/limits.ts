@@ -1,0 +1,2 @@
+export const COLLECTION_REQUEST_LIMIT = 50;
+export const ENABLE_REQUEST_LIMIT = 10;
