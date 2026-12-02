@@ -35,12 +35,11 @@ The `/jobs` catalog reads PostgreSQL only. Turning a company on at `/companies` 
 
 ```sh
 yarn db:migrate
-# Review/edit and enable role/location filters in collection_searches using SQL or yarn db:studio.
 yarn dev --hostname 127.0.0.1
 # Enable companies at /companies.
 ```
 
-The consolidated migration seeds the existing seven employers and three example filters, all disabled. Company choices and filters live in PostgreSQL. Old `collector.local.json` settings are not imported or read by collection. No enabled companies or filters means no provider calls and no catalog deletion. Hirebase searches remain paused, even with a configured key.
+Company choices and optional saved filters live in PostgreSQL. By default, Kyu keeps eligible listings from the companies you enable without requiring a title or location filter. The three disabled example filters are available for operators who want to limit what Kyu stores. No enabled companies means no provider calls or catalog deletion. Hirebase searches remain paused, even with a configured key.
 
 Hourly and enable-triggered refreshes share **50 outbound attempts per UTC clock hour**, with at most 10 for enable-triggered checks. Retries and Greenhouse pay details count, and requests start at least one second apart. Persistent attempt order rotates coverage across enabled companies; provider cooldowns survive restarts and later cycles. Partial/failed/limited refreshes cannot close unseen jobs, and closure permission is locked/rechecked through its database transaction. Directory files are migration inputs only; additions/removals require a reviewed data migration, not an automatic sync. pg-boss owns its separate PostgreSQL queue schema; no Redis or external broker is required.
 

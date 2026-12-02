@@ -510,8 +510,7 @@ export function JobCatalog({ result }: { result: CatalogResult }) {
                       </p>
                     ) : (
                       <p>
-                        Enable <a href="/companies">companies</a> and role/location filters in
-                        PostgreSQL.
+                        Enable <a href="/companies">companies</a> to collect jobs.
                       </p>
                     )}
                   </div>

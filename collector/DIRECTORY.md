@@ -20,7 +20,7 @@ These are unverified **candidates**. No vendor certification, employer-legitimac
 
 Runtime collection reads only `collection_employers` and `collection_searches` in PostgreSQL. Employer permission lives in the `enabled` column, separate from board metadata and historical outcomes. Use `/companies` to enable/disable employers. Retired entries cannot be enabled or scanned. An existing local override or old observation snapshot never grants permission.
 
-Saved role/location filters live in `collection_searches.config`, a JSON object per matching `id`. Review/edit them with SQL or `yarn db:studio`; no filter editor is provided. For example:
+Saved role/location filters are optional: when none are enabled, Kyu retains otherwise eligible jobs from enabled company boards. Optional rules live in `collection_searches.config`, a JSON object per matching `id`. Edit them with SQL or `yarn db:studio` if you want to restrict collection. For example:
 
 ```json
 {
