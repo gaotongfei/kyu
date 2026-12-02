@@ -31,18 +31,18 @@ Imports are reviewed and editable before creating a new resume, never replacemen
 
 ## Job collection
 
-The `/jobs` catalog reads PostgreSQL only. Enable companies at `/companies`; an always-on **pg-boss worker** refreshes enabled companies hourly. Normal `yarn dev` / `yarn start` startup launches Next.js and the separate worker together. There is no Collect button or collection command, and enabling a company waits for the next cycle rather than starting an immediate scan. Browser reads and switches never call providers.
+The `/jobs` catalog reads PostgreSQL only. Turning a company on at `/companies` queues a one-time check; the hourly UTC refresh of enabled companies continues. The separate **pg-boss worker** handles both, so a busy worker, provider cooldown or request limit can prevent an immediate check. Normal `yarn dev` / `yarn start` launches Next.js and the worker together. There is no manual sync control, and web requests never call providers.
 
 ```sh
 yarn db:migrate
 # Review/edit and enable role/location filters in collection_searches using SQL or yarn db:studio.
 yarn dev --hostname 127.0.0.1
-# Enable companies at /companies; the worker picks them up on the next hourly UTC cycle.
+# Enable companies at /companies.
 ```
 
 The consolidated migration seeds the existing seven employers and three example filters, all disabled. Company choices and filters live in PostgreSQL. Old `collector.local.json` settings are not imported or read by collection. No enabled companies or filters means no provider calls and no catalog deletion. Hirebase searches remain paused, even with a configured key.
 
-Each cycle makes at most **50 outbound attempts**, including retries and Greenhouse pay details, one at a time with at least one second between starts. Persistent attempt order rotates coverage across enabled companies; provider cooldowns survive restarts and later cycles. Partial/failed/limited refreshes cannot close unseen jobs, and closure permission is locked/rechecked through its database transaction. Directory files are migration inputs only; additions/removals require a reviewed data migration, not an automatic sync. pg-boss owns its separate PostgreSQL queue schema; no Redis or external broker is required.
+Hourly and enable-triggered refreshes share **50 outbound attempts per UTC clock hour**, with at most 10 for enable-triggered checks. Retries and Greenhouse pay details count, and requests start at least one second apart. Persistent attempt order rotates coverage across enabled companies; provider cooldowns survive restarts and later cycles. Partial/failed/limited refreshes cannot close unseen jobs, and closure permission is locked/rechecked through its database transaction. Directory files are migration inputs only; additions/removals require a reviewed data migration, not an automatic sync. pg-boss owns its separate PostgreSQL queue schema; no Redis or external broker is required.
 
 See [collector operations](collector/README.md) for reports, purge and verification limits, and [directory rules](collector/DIRECTORY.md) for database filters, safe directory updates and attribution.
 
