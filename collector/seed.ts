@@ -37,7 +37,7 @@ export function directorySeedSql(config: CollectionConfig): string {
   const keys = validated.boards.map(boardKey);
   const statements = [
     `-- Complete reviewed directory; retire removals without touching jobs or observed outcomes.
-UPDATE "collection_employers" SET "retired" = true, "enabled" = false${
+UPDATE "collection_employers" SET "retired" = true, "enabled" = false, "sync_requested_at" = NULL${
       keys.length ? ` WHERE "source" NOT IN (${keys.map(literal).join(', ')})` : ''
     };`,
   ];

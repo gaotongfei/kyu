@@ -1,5 +1,6 @@
 export type BoardProvider = 'ashby' | 'greenhouse';
 export type Provider = BoardProvider | 'hirebase';
+export type CollectionTrigger = 'hourly' | 'enable';
 export type WorkArrangement = 'remote' | 'hybrid' | 'onsite';
 
 export interface Board {
@@ -88,6 +89,7 @@ export interface RunReport {
   startedAt: string;
   finishedAt: string | null;
   status: 'running' | 'success' | 'partial' | 'failed' | 'interrupted' | 'skipped';
+  trigger?: CollectionTrigger;
   sources: SourceResult[];
   message?: string;
   requests?: { attempted: number; limit: number };

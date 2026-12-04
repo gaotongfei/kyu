@@ -31,15 +31,16 @@ function fixtureStore(config = fixtureConfig()) {
   const store: jest.Mocked<CollectionStore> = {
     acquireLock: jest.fn(async () => release),
     assertLock: jest.fn(async () => {}),
+    claimPendingSyncs: jest.fn(async () => []),
     loadConfig: jest.fn(async () => config),
     isBoardEnabled: jest.fn<
       ReturnType<CollectionStore['isBoardEnabled']>,
       Parameters<CollectionStore['isBoardEnabled']>
     >(async () => true),
-    noteBoardAttempt: jest.fn<
-      ReturnType<CollectionStore['noteBoardAttempt']>,
-      Parameters<CollectionStore['noteBoardAttempt']>
-    >(async (source) => store.isBoardEnabled(source)),
+    reserveBoardAttempt: jest.fn<
+      ReturnType<CollectionStore['reserveBoardAttempt']>,
+      Parameters<CollectionStore['reserveBoardAttempt']>
+    >(async (source) => ((await store.isBoardEnabled(source)) ? 'allowed' : 'disabled')),
     providerAvailableAt: jest.fn<
       ReturnType<CollectionStore['providerAvailableAt']>,
       Parameters<CollectionStore['providerAvailableAt']>
@@ -90,8 +91,10 @@ function http(fetcher: typeof fetch, onSleep?: () => void) {
   return new ProviderHttp({
     fetch: fetcher,
     sleep: async (ms) => {
+      if (clock > 0) {
+        onSleep?.();
+      }
       clock += ms;
-      onSleep?.();
     },
     now: () => clock,
   });
@@ -141,7 +144,7 @@ test('retains independent successes and reports failures without leaking secrets
   expect(release).toHaveBeenCalledTimes(1);
 });
 
-test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
+test.each(['no companies', 'all disabled'])(
   '%s is an explicit no-op without provider calls or catalog pruning',
   async (scenario) => {
     const { store, config, release } = fixtureStore();
@@ -152,12 +155,6 @@ test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
       config.boards.forEach((board) => {
         board.enabled = false;
       });
-    }
-    if (scenario === 'no filters') {
-      config.searches = [];
-    }
-    if (scenario === 'disabled filters') {
-      config.searches[0].enabled = false;
     }
     const fetcher = jest.fn();
     const report = await runCollection(store, { http: http(fetcher) });
@@ -171,6 +168,54 @@ test.each(['no companies', 'all disabled', 'no filters', 'disabled filters'])(
     expect(release).toHaveBeenCalled();
   }
 );
+
+test.each(['hourly', 'enable'] as const)(
+  '%s collection works without an enabled filter',
+  async (trigger) => {
+    const { store, config } = fixtureStore();
+    config.searches = trigger === 'hourly' ? [] : [{ ...search, enabled: false }];
+    config.boards = config.boards.slice(0, 1);
+    store.claimPendingSyncs.mockResolvedValue(['ashby:ashby']);
+    const fetcher = jest.fn(async () => new Response(JSON.stringify(ashby)));
+    const report = await runCollection(store, { trigger, http: http(fetcher) });
+    expect(report.status).toBe('success');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(store.persistSource).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ title: 'Software Engineer' })]),
+      expect.objectContaining({ source: 'ashby:ashby', searches: config.searches })
+    );
+  }
+);
+
+test('enable delivery with nothing to claim avoids a misleading empty run report', async () => {
+  const { store, release } = fixtureStore();
+  const fetcher = jest.fn();
+  const report = await runCollection(store, { trigger: 'enable', http: http(fetcher) });
+  expect(report).toMatchObject({
+    status: 'skipped',
+    trigger: 'enable',
+    requests: { attempted: 0 },
+  });
+  expect(store.claimPendingSyncs).toHaveBeenCalledTimes(1);
+  expect(store.loadConfig).not.toHaveBeenCalled();
+  expect(store.startRun).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
+test('a denied shared allowance never calls the provider or prunes from an enable delivery', async () => {
+  const { store, config } = fixtureStore();
+  config.boards = config.boards.slice(0, 1);
+  store.claimPendingSyncs.mockResolvedValue(['ashby:ashby']);
+  store.reserveBoardAttempt.mockResolvedValue('limited');
+  const fetcher = jest.fn();
+  const report = await runCollection(store, { trigger: 'enable', http: http(fetcher) });
+  expect(store.loadConfig).toHaveBeenCalledWith(['ashby:ashby']);
+  expect(store.reserveBoardAttempt).toHaveBeenCalledWith('ashby:ashby', expect.any(Date), 'enable');
+  expect(store.prune).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(report.sources[0]).toMatchObject({ status: 'skipped', complete: false, deactivated: 0 });
+});
 
 test('only enabled companies receive requests; connected Hirebase credentials never trigger work', async () => {
   const { store, config } = fixtureStore();
@@ -331,7 +376,11 @@ test('persisted cooldowns skip one provider without consuming attempts or stoppi
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(report.requests?.attempted).toBe(1);
   expect(report.sources.map((source) => source.status)).toEqual(['skipped', 'success']);
-  expect(store.noteBoardAttempt).not.toHaveBeenCalledWith('ashby:ashby', expect.any(Date));
+  expect(store.reserveBoardAttempt).not.toHaveBeenCalledWith(
+    'ashby:ashby',
+    expect.any(Date),
+    'hourly'
+  );
 });
 
 test('rejects invalid limits or overlapping collectors before side effects', async () => {

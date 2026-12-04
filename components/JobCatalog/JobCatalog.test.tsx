@@ -600,15 +600,16 @@ describe('JobCatalog', () => {
     }
   });
 
-  it('shows an honest no-data state with database/Companies guidance and no obsolete collection command or sample rows', () => {
+  it('links to Companies when the catalog is empty without requiring database filter setup', () => {
     const { container } = render(<JobCatalog result={fixtureCatalog({ jobs: [], total: 0 })} />);
     expect(screen.getByRole('heading', { name: 'No collected jobs to show.' })).toBeInTheDocument();
-    expect(screen.getByText(/role\/location filters in/)).toHaveTextContent(
-      'Enable companies and role/location filters in PostgreSQL.'
+    const companies = screen.getByRole('link', { name: /^companies$/ });
+    expect(companies).toHaveAttribute('href', '/companies');
+    expect(companies.parentElement).toHaveTextContent('Enable companies to collect jobs.');
+    expect(container).not.toHaveTextContent(
+      /PostgreSQL|role\/location|yarn collect|local configuration/
     );
-    expect(screen.getByRole('link', { name: /^companies$/ })).toHaveAttribute('href', '/companies');
-    expect(container).not.toHaveTextContent(/yarn collect|local configuration/);
-    expect(screen.getByText('Not collected yet.')).toBeInTheDocument();
+    expect(screen.getByText('No hourly refresh yet.')).toBeInTheDocument();
     expect(container.querySelector('details')).toBeNull();
     expect(screen.getByText('Showing 0–0 of 0 · Page 1 of 1')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Next page' })).not.toBeInTheDocument();

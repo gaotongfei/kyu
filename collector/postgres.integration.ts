@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import {
   isCompanyEnabled,
@@ -20,6 +20,7 @@ import {
   collectionSearches,
   collectionProviderCooldowns,
   collectionJobs,
+  collectionRequestBudget,
   collectionReservations,
   collectionRuns,
   collectionSuppressions,
@@ -232,6 +233,7 @@ beforeEach(async () => {
   await connection.db.delete(collectionSuppressions);
   await connection.db.delete(collectionUsage);
   await connection.db.delete(collectionProviderCooldowns);
+  await connection.db.delete(collectionRequestBudget);
   await connection.db.delete(collectionEmployers);
   await connection.db.delete(collectionSearches);
   await connection.client.unsafe(directorySeedSql(loadSeedConfig()));
@@ -247,7 +249,7 @@ test('editor-only database upgrades without changing resume data and migrations 
   assert.deepEqual(retained, preservedResume);
   const tables =
     await connection.client`select tablename from pg_tables where schemaname='public' and tablename like 'collection_%'`;
-  assert.equal(tables.length, 9);
+  assert.equal(tables.length, 10);
   const employers = await connection.db.select().from(collectionEmployers);
   assert.equal(employers.length, 7);
   assert(employers.every((entry) => !entry.enabled && !entry.retired));
@@ -325,8 +327,11 @@ test('search edits remove out-of-scope content without falsely closing jobs', as
   assert.equal((await rows()).length, 1);
   const changed = { ...search, id: 'replacement' };
   assert.equal(await store.prune([changed]), 0);
-  assert.deepEqual((await rows())[0].matchedSearchIds, ['replacement']);
-  assert.equal(await store.prune([{ ...changed, enabled: false }]), 1);
+  const matched = await rows();
+  assert.deepEqual(matched[0].matchedSearchIds, ['replacement']);
+  assert.equal(await store.prune([{ ...changed, enabled: false }]), 0);
+  assert.deepEqual(await rows(), matched);
+  assert.equal(await store.prune([{ ...changed, titlePhrases: ['accountant'] }]), 1);
   assert.equal((await rows()).length, 0);
 });
 
@@ -426,6 +431,42 @@ test('only the database-enabled company is collected despite disabled peers in t
   );
 });
 
+test('unfiltered hourly refresh retains valid listings and only closes missing jobs on the refreshed board', async () => {
+  const source = 'ashby:ashby';
+  const other = 'greenhouse:figma';
+  const board = config.boards.find((entry) => entry.provider === 'ashby')!;
+  await configureCollection({ boards: [board], searches: [] });
+  await store.persistSource([job(source, 'missing')], scope(source));
+  await store.persistSource([job(other, 'other-board')], scope(other));
+  const requests: string[] = [];
+  const result = await runCollection(store, {
+    http: new ProviderHttp({
+      sleep: async () => {},
+      fetch: async (url) => {
+        requests.push(String(url));
+        return new Response(
+          JSON.stringify({
+            apiVersion: '1',
+            jobs: [{ id: 'new', title: 'Marketing Manager', isListed: true }],
+          })
+        );
+      },
+    }),
+  });
+  assert.deepEqual(requests, [
+    'https://api.ashbyhq.com/posting-api/job-board/ashby?includeCompensation=true',
+  ]);
+  assert.equal(result.status, 'success');
+  assert.equal(result.removedOutOfScope, 0);
+  assert.equal(result.sources[0].deactivated, 1);
+  const retained = await rows();
+  const discovered = retained.find((row) => row.sourceJobId === 'new');
+  assert.equal(discovered?.title, 'Marketing Manager');
+  assert.deepEqual(discovered?.matchedSearchIds, []);
+  assert.equal(retained.find((row) => row.sourceJobId === 'missing')?.active, false);
+  assert.equal(retained.find((row) => row.sourceJobId === 'other-board')?.active, true);
+});
+
 test('database disablement during a list stops details and cannot deactivate unseen jobs', async () => {
   const greenhouse = config.boards.find((board) => board.provider === 'greenhouse')!;
   await configureCollection({ boards: [greenhouse], searches: [search] });
@@ -466,6 +507,69 @@ test('database disablement during a list stops details and cannot deactivate uns
   );
 });
 
+test('a limited enable refresh preserves unseen jobs and cannot replace the hourly catalog report', async () => {
+  const target = 'greenhouse:figma';
+  const other = 'ashby:ashby';
+  await configureCollection({
+    ...config,
+    searches: [{ ...search, titlePhrases: ['Fixture Only'] }],
+  });
+  await connection.db
+    .update(collectionEmployers)
+    .set({ syncRequestedAt: null })
+    .where(eq(collectionEmployers.source, other));
+  await store.persistSource([job(target, 'unseen')], scope(target));
+  await store.persistSource([job(other, 'unrelated')], scope(other));
+  const previous = {
+    ...report(),
+    startedAt: at(24).toISOString(),
+    finishedAt: at(24).toISOString(),
+    status: 'success' as const,
+  };
+  await connection.db.insert(collectionRuns).values({
+    id: previous.id,
+    startedAt: at(24),
+    finishedAt: at(24),
+    status: previous.status,
+    report: previous,
+    config,
+  });
+  await connection.db.insert(collectionRequestBudget).values({
+    id: 1,
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') + interval '1 hour'`,
+    attempts: 9,
+    enableAttempts: 9,
+  });
+  const requests: string[] = [];
+  const result = await runCollection(store, {
+    trigger: 'enable',
+    http: new ProviderHttp({
+      sleep: async () => {},
+      fetch: async (url) => {
+        requests.push(String(url));
+        return new Response(
+          JSON.stringify({
+            jobs: [{ id: 'new', title: 'Fixture Only', location: { name: 'Toronto, Canada' } }],
+            meta: { total: 1 },
+          })
+        );
+      },
+    }),
+  });
+  assert.deepEqual(requests, [
+    'https://boards-api.greenhouse.io/v1/boards/figma/jobs?content=true',
+  ]);
+  assert.equal(result.sources.length, 1);
+  assert.equal(result.sources[0].source, target);
+  assert.equal(result.sources[0].status, 'partial');
+  assert.equal(result.sources[0].deactivated, 0);
+  const retained = await rows();
+  assert.equal(retained.find((row) => row.sourceJobId === 'unseen')?.active, true);
+  assert.equal(retained.find((row) => row.sourceJobId === 'unrelated')?.active, true);
+  assert.equal(retained.find((row) => row.sourceJobId === 'new')?.payload.detailsComplete, false);
+  assert.equal((await queryCatalog(connection.db, catalogFilters({}))).lastRun?.id, previous.id);
+});
+
 test('a committed disable after the final runner check cannot authorize closure or a complete report', async () => {
   const board = config.boards.find((entry) => entry.provider === 'ashby')!;
   await configureCollection({ boards: [board], searches: [search] });
@@ -503,6 +607,9 @@ test('capped automatic cycles rotate by persistent attempt time instead of starv
   const observed = new Set<string>();
   const perCycle: string[][] = [];
   for (let cycle = 0; cycle < 2; cycle += 1) {
+    await connection.db.update(collectionRequestBudget).set({
+      hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'`,
+    });
     let clock = 0;
     const requests: string[] = [];
     perCycle.push(requests);
@@ -528,6 +635,43 @@ test('capped automatic cycles rotate by persistent attempt time instead of starv
   }
   assert.equal(observed.size, 55);
   assert(perCycle[1].slice(0, 5).every((url) => !perCycle[0].includes(url)));
+});
+
+test('hourly and enable attempts share a persistent allowance without moving skipped boards', async () => {
+  await configureCollection(config);
+  const source = 'ashby:ashby';
+  assert.equal(await store.reserveBoardAttempt('ashby:missing', at(25), 'enable'), 'disabled');
+  assert.deepEqual(await connection.db.select().from(collectionRequestBudget), []);
+
+  assert.equal(await store.reserveBoardAttempt(source, at(25), 'enable'), 'allowed');
+  await connection.db.update(collectionRequestBudget).set({
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') + interval '1 hour'`,
+  });
+  for (let index = 1; index < 10; index += 1) {
+    assert.equal(await store.reserveBoardAttempt(source, at(25), 'enable'), 'allowed');
+  }
+  const successor = new PostgresCollectionStore(connection.db, connection.client);
+  assert.equal(await successor.reserveBoardAttempt(source, at(26), 'enable'), 'limited');
+  const [employer] = await connection.db
+    .select()
+    .from(collectionEmployers)
+    .where(eq(collectionEmployers.source, source));
+  assert.deepEqual(employer.lastAttemptedAt, at(25));
+  for (let index = 0; index < 40; index += 1) {
+    assert.equal(await successor.reserveBoardAttempt(source, at(25), 'hourly'), 'allowed');
+  }
+  assert.equal(await store.reserveBoardAttempt(source, at(26), 'hourly'), 'limited');
+  const [full] = await connection.db.select().from(collectionRequestBudget);
+  assert.equal(full.attempts, 50);
+  assert.equal(full.enableAttempts, 10);
+
+  await connection.db.update(collectionRequestBudget).set({
+    hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'`,
+  });
+  assert.equal(await successor.reserveBoardAttempt(source, at(26), 'enable'), 'allowed');
+  const [reset] = await connection.db.select().from(collectionRequestBudget);
+  assert.equal(reset.attempts, 1);
+  assert.equal(reset.enableAttempts, 1);
 });
 
 test('Retry-After cooldowns survive the next cycle and cannot be shortened by another write', async () => {

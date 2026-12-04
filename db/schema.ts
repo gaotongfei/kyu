@@ -11,6 +11,7 @@ import {
   timestamp,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { COLLECTION_REQUEST_LIMIT, ENABLE_REQUEST_LIMIT } from '../collector/limits';
 import type {
   Board,
   BoardProvider,
@@ -74,8 +75,14 @@ export const collectionEmployers = pgTable(
     enabled: boolean('enabled').notNull().default(false),
     retired: boolean('retired').notNull().default(false),
     lastAttemptedAt: timestamp('last_attempted_at', { withTimezone: true }),
+    syncRequestedAt: timestamp('sync_requested_at', { withTimezone: true }),
   },
   (table) => [
+    index('collection_employers_pending_sync_idx')
+      .on(table.syncRequestedAt, table.source)
+      .where(
+        sql`${table.enabled} AND NOT ${table.retired} AND ${table.syncRequestedAt} IS NOT NULL`
+      ),
     check(
       'collection_employers_identity',
       sql`coalesce(
@@ -128,6 +135,24 @@ export const collectionProviderCooldowns = pgTable(
     check(
       'collection_provider_cooldowns_provider',
       sql`${table.provider} IN ('ashby', 'greenhouse')`
+    ),
+  ]
+);
+
+export const collectionRequestBudget = pgTable(
+  'collection_request_budget',
+  {
+    id: integer('id').primaryKey(),
+    hourStartedAt: timestamp('hour_started_at', { withTimezone: true }).notNull(),
+    attempts: integer('attempts').notNull(),
+    enableAttempts: integer('enable_attempts').notNull(),
+  },
+  (table) => [
+    check('collection_request_budget_single_row', sql`${table.id} = 1`),
+    check(
+      'collection_request_budget_bounds',
+      sql`${table.attempts} BETWEEN 1 AND ${sql.raw(String(COLLECTION_REQUEST_LIMIT))}
+        AND ${table.enableAttempts} BETWEEN 0 AND least(${table.attempts}, ${sql.raw(String(ENABLE_REQUEST_LIMIT))})`
     ),
   ]
 );

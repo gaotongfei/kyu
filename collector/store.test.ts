@@ -233,6 +233,30 @@ test('prunes all stored jobs against enabled searches; retained rows change only
   expect(query(f, /^delete from "collection_jobs"/).params).toEqual(['hirebase', 'two']);
 });
 
+test('without enabled filters, pruning leaves existing jobs untouched', async () => {
+  const f = fixture();
+  f.replies.push([['ashby:fixture', 'one', job()]]);
+  expect(await f.store.prune([{ ...search, enabled: false }])).toBe(0);
+  expect(f.queries).toEqual([]);
+});
+
+test('without enabled filters, a valid board job is retained but a suppressed job is not', async () => {
+  const f = fixture();
+  f.replies.push([], [], [['purged']], []);
+  expect(
+    await f.store.persistSource([{ ...job(), title: 'Accountant' }, job('purged')], {
+      source: 'ashby:fixture',
+      complete: false,
+      searches: [{ ...search, enabled: false }],
+      observedAt,
+    })
+  ).toEqual({ retained: 1, deactivated: 0, complete: false });
+  const inserts = f.queries.filter((entry) => /^insert into "collection_jobs"/.test(entry.text));
+  expect(inserts).toHaveLength(1);
+  expect(inserts[0].params).toContain('Accountant');
+  expect(inserts[0].params).toContain('[]');
+});
+
 test('upserts only matches, deletes present nonmatches, respects suppression, and uses ALL seen IDs for missing detection', async () => {
   const f = fixture();
   const nonmatch = { ...job('no-match'), title: 'Accountant' };

@@ -1,5 +1,6 @@
 /** @jest-environment node */
-import { COLLECTION_REQUEST_LIMIT, mapBounded, ProviderHttp } from './http';
+import { mapBounded, ProviderHttp } from './http';
+import { COLLECTION_REQUEST_LIMIT } from './limits';
 
 const url = 'https://api.hirebase.org/v2/jobs/search';
 const reply = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -119,6 +120,24 @@ test('board sessions serialize and pace all requests across guarded clients', as
   expect(session.requestCount).toBe(5);
   await expect(session.request(url, { method: 'POST' })).rejects.toThrow('allowlisted');
   expect(session.requestCount).toBe(5);
+});
+
+test('a new production cycle paces its first request after the preceding cycle', async () => {
+  let clock = 0;
+  const starts: number[] = [];
+  const http = new ProviderHttp({
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    fetch: async () => {
+      starts.push(clock);
+      return reply({ jobs: [] });
+    },
+  });
+  await http.forBoards({ paceFirst: true }).request('https://api.ashbyhq.com/first');
+  await http.forBoards({ paceFirst: true }).request('https://api.ashbyhq.com/second');
+  expect(starts).toEqual([1000, 2000]);
 });
 
 test('the hard board-session budget includes every retry and is shared across guards', async () => {

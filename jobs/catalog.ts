@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, ilike, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import type { Database } from '../db/core';
 import { collectionBoards, collectionJobs, collectionRuns } from '../db/schema';
 import { literalLike } from './filters';
@@ -38,6 +38,7 @@ export async function queryCatalog(
       const [last] = await tx
         .select({ report: collectionRuns.report })
         .from(collectionRuns)
+        .where(sql`${collectionRuns.report}->>'trigger' is distinct from 'enable'`)
         .orderBy(desc(collectionRuns.startedAt))
         .limit(1);
       const boards = await tx

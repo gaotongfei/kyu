@@ -120,12 +120,14 @@ before(async () => {
   migrationRoot = mkdtempSync(join(tmpdir(), 'kyu-directory-migrations-'));
   mkdirSync(join(migrationRoot, 'meta'));
   const journal = JSON.parse(readFileSync('db/migrations/meta/_journal.json', 'utf8'));
-  assert.equal(journal.entries.length, 2);
+  assert.equal(journal.entries.length, 3);
   assert.equal(journal.entries[0].tag, '0000_resume_documents');
   assert.ok(journal.entries[1].when > journal.entries[0].when);
-  journal.entries = journal.entries.slice(0, 1);
-  writeFileSync(join(migrationRoot, 'meta/_journal.json'), JSON.stringify(journal));
-  for (const entry of journal.entries) {
+  assert.ok(journal.entries[2].when > journal.entries[1].when);
+  const initial = { ...journal, entries: journal.entries.slice(0, 1) };
+  const baseline = { ...journal, entries: journal.entries.slice(0, 2) };
+  writeFileSync(join(migrationRoot, 'meta/_journal.json'), JSON.stringify(initial));
+  for (const entry of baseline.entries) {
     copyFileSync(`db/migrations/${entry.tag}.sql`, join(migrationRoot, `${entry.tag}.sql`));
   }
   await migrate(connection.db, { migrationsFolder: migrationRoot });
@@ -137,10 +139,10 @@ before(async () => {
     updatedAt: new Date('2026-11-24T13:14:15Z'),
   });
   const originalResumes = await connection.db.select().from(resumes);
-  await migrate(connection.db, { migrationsFolder: 'db/migrations' });
-  assert.deepEqual(await connection.db.select().from(resumes), originalResumes);
+  writeFileSync(join(migrationRoot, 'meta/_journal.json'), JSON.stringify(baseline));
+  await migrate(connection.db, { migrationsFolder: migrationRoot });
 
-  // Collector content and stale observed permission exist only after the consolidated migration.
+  // Populate the prior collector schema before applying the additive sync migration.
   const payload = {
     ...normalizeHirebase({
       _id: 'existing-job',
@@ -171,6 +173,19 @@ before(async () => {
     lastSuccessAt: new Date('2026-11-24T12:00:00Z'),
   });
   preserved = await existingData();
+  await connection.db.execute(
+    sql`update collection_employers set enabled = true where source = 'ashby:ashby'`
+  );
+  await migrate(connection.db, { migrationsFolder: 'db/migrations' });
+  assert.deepEqual(await connection.db.select().from(resumes), originalResumes);
+  assert.deepEqual(await existingData(), preserved);
+  const [existing] = await connection.db
+    .select()
+    .from(collectionEmployers)
+    .where(eq(collectionEmployers.source, 'ashby:ashby'));
+  assert.equal(existing.enabled, true);
+  assert.equal(existing.syncRequestedAt, null);
+  await setCompanyEnabled(connection.db, 'ashby:ashby', false);
 });
 
 after(async () => {
@@ -329,6 +344,42 @@ test('updates only a known nonretired source with primitive boolean permission a
   assert.equal((await listCompanies(connection.db)).total, 6);
 });
 
+test('enable and pending work save together, repeated enables coalesce, and disable cancels', async () => {
+  await reset();
+  const source = 'ashby:ashby';
+  const employer = async () =>
+    (
+      await connection.db
+        .select()
+        .from(collectionEmployers)
+        .where(eq(collectionEmployers.source, source))
+    )[0];
+  await connection.db.execute(
+    sql`alter table collection_employers add constraint test_no_pending check (sync_requested_at is null)`
+  );
+  try {
+    await assert.rejects(setCompanyEnabled(connection.db, source, true));
+    assert.equal((await employer()).enabled, false);
+    assert.equal((await employer()).syncRequestedAt, null);
+  } finally {
+    await connection.db.execute(
+      sql`alter table collection_employers drop constraint test_no_pending`
+    );
+  }
+  await Promise.all(
+    Array.from({ length: 4 }, () => setCompanyEnabled(connection.db, source, true))
+  );
+  const pending = await employer();
+  assert.equal(pending.enabled, true);
+  assert.ok(pending.syncRequestedAt);
+  await setCompanyEnabled(connection.db, source, true);
+  assert.deepEqual(await employer(), pending);
+  await setCompanyEnabled(connection.db, source, false);
+  assert.equal((await employer()).syncRequestedAt, null);
+  await setCompanyEnabled(connection.db, source, true);
+  assert.ok((await employer()).syncRequestedAt);
+});
+
 test('loads only database-enabled boards, validates JSON facts, and never needs local files', async () => {
   await reset();
   const enabledSearch = { ...config.searches[0], enabled: true, countries: ['Canada'] };
@@ -393,6 +444,7 @@ test('future seed metadata preserves choices and filter edits; removals retire a
     .where(eq(collectionEmployers.source, 'ashby:linear'));
   assert.equal(removed.retired, true);
   assert.equal(removed.enabled, false);
+  assert.equal(removed.syncRequestedAt, null);
   assert.equal((await listCompanies(connection.db, 'Ashby renamed')).total, 1);
   await seed(config);
   assert.equal(await isCompanyEnabled(connection.db, 'ashby:ashby'), true);

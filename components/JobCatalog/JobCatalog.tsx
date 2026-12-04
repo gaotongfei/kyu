@@ -114,7 +114,7 @@ function CollectionIcon({ status }: { status: CollectionStatus }) {
 
 function CollectionReport({ report }: { report: RunReport | null }) {
   if (!report) {
-    return <p className={`${classes.metadata} ${classes.noRun}`}>Not collected yet.</p>;
+    return <p className={`${classes.metadata} ${classes.noRun}`}>No hourly refresh yet.</p>;
   }
   const hasHirebase = report.sources.some((source) => source.provider === 'hirebase');
   return (
@@ -510,8 +510,7 @@ export function JobCatalog({ result }: { result: CatalogResult }) {
                       </p>
                     ) : (
                       <p>
-                        Enable <a href="/companies">companies</a> and role/location filters in
-                        PostgreSQL.
+                        Enable <a href="/companies">companies</a> to collect jobs.
                       </p>
                     )}
                   </div>

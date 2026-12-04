@@ -4,6 +4,7 @@ import type {
   BoardProvider,
   CollectedJob,
   CollectionConfig,
+  CollectionTrigger,
   RunReport,
   SavedSearch,
 } from './types';
@@ -11,9 +12,14 @@ import type {
 export interface CollectionStore {
   acquireLock(): Promise<() => Promise<void>>;
   assertLock(): Promise<void>;
-  loadConfig(): Promise<CollectionConfig>;
+  claimPendingSyncs(): Promise<string[]>;
+  loadConfig(sources?: string[]): Promise<CollectionConfig>;
   isBoardEnabled(source: string): Promise<boolean>;
-  noteBoardAttempt(source: string, at: Date): Promise<boolean>;
+  reserveBoardAttempt(
+    source: string,
+    at: Date,
+    trigger: CollectionTrigger
+  ): Promise<'allowed' | 'disabled' | 'limited'>;
   providerAvailableAt(provider: BoardProvider): Promise<Date | null>;
   deferProvider(provider: BoardProvider, until: Date): Promise<void>;
   startRun(report: RunReport, config: CollectionConfig): Promise<void>;

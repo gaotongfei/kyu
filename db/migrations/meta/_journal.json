@@ -15,6 +15,13 @@
       "when": 1795753409487,
       "tag": "20261127042329_collection",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796194251268,
+      "tag": "20261202065051_company_sync_on_enable",
+      "breakpoints": true
     }
   ]
 }

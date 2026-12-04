@@ -1,5 +1,6 @@
-import { and, asc, count, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, ilike, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { boardKey, parseConfig } from '../collector/config';
+import { COLLECTION_REQUEST_LIMIT } from '../collector/limits';
 import type { CollectionConfig } from '../collector/types';
 import type { Database } from '../db/core';
 import { collectionEmployers, collectionSearches } from '../db/schema';
@@ -123,7 +124,12 @@ export async function setCompanyEnabled(
   }
   const updated = await db
     .update(collectionEmployers)
-    .set({ enabled })
+    .set({
+      enabled,
+      syncRequestedAt: enabled
+        ? sql`case when ${collectionEmployers.enabled} then ${collectionEmployers.syncRequestedAt} else clock_timestamp() end`
+        : null,
+    })
     .where(and(eq(collectionEmployers.source, source), eq(collectionEmployers.retired, false)))
     .returning({ source: collectionEmployers.source });
   if (!updated.length) {
@@ -131,14 +137,50 @@ export async function setCompanyEnabled(
   }
 }
 
-export async function loadCollectionConfig(db: Database): Promise<CollectionConfig> {
+const enabledCompanies = sql`${collectionEmployers.enabled} AND NOT ${collectionEmployers.retired}`;
+const pendingSync = and(enabledCompanies, isNotNull(collectionEmployers.syncRequestedAt));
+
+export async function hasPendingCompanySyncs(db: Database): Promise<boolean> {
+  const [row] = await db
+    .select({ source: collectionEmployers.source })
+    .from(collectionEmployers)
+    .where(pendingSync)
+    .limit(1);
+  return row !== undefined;
+}
+
+export async function claimPendingCompanySyncs(db: Database): Promise<string[]> {
+  const pending = db
+    .$with('pending_company_syncs')
+    .as(
+      db
+        .select({ source: collectionEmployers.source })
+        .from(collectionEmployers)
+        .where(pendingSync)
+        .orderBy(asc(collectionEmployers.syncRequestedAt), asc(collectionEmployers.source))
+        .limit(COLLECTION_REQUEST_LIMIT)
+        .for('update', { skipLocked: true })
+    );
+  const rows = await db
+    .with(pending)
+    .update(collectionEmployers)
+    .set({ syncRequestedAt: null })
+    .where(inArray(collectionEmployers.source, db.select({ source: pending.source }).from(pending)))
+    .returning({ source: collectionEmployers.source });
+  return rows.map((row) => row.source);
+}
+
+export async function loadCollectionConfig(
+  db: Database,
+  sources?: string[]
+): Promise<CollectionConfig> {
   return db.transaction(
     async (tx) => {
       // Disabled/retired boards are not fetched, validated, or used as a fallback.
       const employers = await tx
         .select()
         .from(collectionEmployers)
-        .where(and(eq(collectionEmployers.enabled, true), eq(collectionEmployers.retired, false)))
+        .where(and(enabledCompanies, sources && inArray(collectionEmployers.source, sources)))
         .orderBy(
           sql`${collectionEmployers.lastAttemptedAt} asc nulls first`,
           asc(collectionEmployers.source)

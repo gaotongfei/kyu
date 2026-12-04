@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, gte, inArray, notInArray, sql } from 'drizzle-orm';
-import { isCompanyEnabled, loadCollectionConfig } from '../companies/repository';
+import {
+  claimPendingCompanySyncs,
+  isCompanyEnabled,
+  loadCollectionConfig,
+} from '../companies/repository';
 import type { Database, DatabaseClient } from '../db/core';
 import {
   collectionBoards,
   collectionEmployers,
   collectionProviderCooldowns,
   collectionJobs,
+  collectionRequestBudget,
   collectionReservations,
   collectionRuns,
   collectionSuppressions,
@@ -14,6 +19,7 @@ import {
 } from '../db/schema';
 import { boardKey } from './config';
 import type { UsageLedger } from './hirebase';
+import { COLLECTION_REQUEST_LIMIT, ENABLE_REQUEST_LIMIT } from './limits';
 import { locationText, matchedSearchIds } from './matching';
 import type { CollectionStore } from './store-contract';
 import type {
@@ -21,6 +27,7 @@ import type {
   BoardProvider,
   CollectedJob,
   CollectionConfig,
+  CollectionTrigger,
   RunReport,
   SavedSearch,
 } from './types';
@@ -126,6 +133,7 @@ function reportSnapshot(report: RunReport): RunReport {
     startedAt: report.startedAt,
     finishedAt: report.finishedAt,
     status: report.status,
+    ...(report.trigger === undefined ? {} : { trigger: report.trigger }),
     ...(report.message === undefined ? {} : { message: safeMessage(report.message) ?? undefined }),
     ...(report.requests === undefined
       ? {}
@@ -255,10 +263,25 @@ export class PostgresCollectionStore implements CollectionStore {
     });
   }
 
-  async loadConfig(): Promise<CollectionConfig> {
+  private async startupTransaction<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
+    await this.assertLock();
+    return this.db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${STARTUP_LOCK}::bigint)`);
+      await this.assertLock();
+      return work(tx);
+    });
+  }
+
+  async claimPendingSyncs(): Promise<string[]> {
+    return safely('Pending company syncs could not be claimed', () =>
+      this.startupTransaction(claimPendingCompanySyncs)
+    );
+  }
+
+  async loadConfig(sources?: string[]): Promise<CollectionConfig> {
     await this.assertLock();
     return safely('Database collection configuration could not be verified', () =>
-      loadCollectionConfig(this.db)
+      loadCollectionConfig(this.db, sources)
     );
   }
 
@@ -269,14 +292,21 @@ export class PostgresCollectionStore implements CollectionStore {
     );
   }
 
-  async noteBoardAttempt(source: string, at: Date): Promise<boolean> {
+  async reserveBoardAttempt(
+    source: string,
+    at: Date,
+    trigger: CollectionTrigger
+  ): Promise<'allowed' | 'disabled' | 'limited'> {
     requireValue(sourceProvider(source) !== 'hirebase', 'Invalid board attempt source');
     const time = validDate(at);
+    const budget = collectionRequestBudget;
+    const enabledWork = trigger === 'enable' ? 1 : 0;
+    const newHour = sql`${budget.hourStartedAt} < excluded.hour_started_at`;
     return safely('Company attempt could not be recorded', () =>
       this.transaction(async (tx) => {
-        const updated = await tx
-          .update(collectionEmployers)
-          .set({ lastAttemptedAt: time })
+        const [employer] = await tx
+          .select({ source: collectionEmployers.source })
+          .from(collectionEmployers)
           .where(
             and(
               eq(collectionEmployers.source, source),
@@ -284,8 +314,38 @@ export class PostgresCollectionStore implements CollectionStore {
               eq(collectionEmployers.retired, false)
             )
           )
-          .returning({ source: collectionEmployers.source });
-        return updated.length === 1;
+          .for('update');
+        if (!employer) {
+          return 'disabled';
+        }
+        await this.assertLock();
+        const [reserved] = await tx
+          .insert(budget)
+          .values({
+            id: 1,
+            hourStartedAt: sql`date_trunc('hour', clock_timestamp(), 'UTC')`,
+            attempts: 1,
+            enableAttempts: enabledWork,
+          })
+          .onConflictDoUpdate({
+            target: budget.id,
+            set: {
+              hourStartedAt: sql`greatest(${budget.hourStartedAt}, excluded.hour_started_at)`,
+              attempts: sql`case when ${newHour} then 1 else ${budget.attempts} + 1 end`,
+              enableAttempts: sql`case when ${newHour} then excluded.enable_attempts else ${budget.enableAttempts} + excluded.enable_attempts end`,
+            },
+            setWhere: sql`${newHour} or (${budget.attempts} < ${COLLECTION_REQUEST_LIMIT}
+              and ${budget.enableAttempts} + excluded.enable_attempts <= ${ENABLE_REQUEST_LIMIT})`,
+          })
+          .returning({ id: budget.id });
+        if (!reserved) {
+          return 'limited';
+        }
+        await tx
+          .update(collectionEmployers)
+          .set({ lastAttemptedAt: time })
+          .where(eq(collectionEmployers.source, source));
+        return 'allowed';
       })
     );
   }
@@ -326,11 +386,8 @@ export class PostgresCollectionStore implements CollectionStore {
       report.status === 'running' && report.finishedAt === null,
       'A new collector run must be running'
     );
-    await this.assertLock();
     await safely('Collector run could not be started', () =>
-      this.db.transaction(async (tx) => {
-        await tx.execute(sql`select pg_advisory_xact_lock(${STARTUP_LOCK}::bigint)`);
-        await this.assertLock();
+      this.startupTransaction(async (tx) => {
         const interrupted = await tx
           .select({ id: collectionRuns.id, report: collectionRuns.report })
           .from(collectionRuns)
@@ -395,6 +452,9 @@ export class PostgresCollectionStore implements CollectionStore {
   }
 
   async prune(searches: SavedSearch[]): Promise<number> {
+    if (!searches.some((search) => search.enabled)) {
+      return 0;
+    }
     return safely('Collector catalog could not be pruned', () =>
       this.transaction(async (tx) => {
         const jobs = await tx
@@ -432,6 +492,8 @@ export class PostgresCollectionStore implements CollectionStore {
     }
   ): Promise<{ retained: number; deactivated: number; complete: boolean }> {
     const provider = sourceProvider(options.source);
+    const mustMatchFilter =
+      provider === 'hirebase' || options.searches.some((search) => search.enabled);
     const observedAt = validDate(options.observedAt);
     const seen = new Set<string>();
     for (const job of jobs) {
@@ -484,7 +546,7 @@ export class PostgresCollectionStore implements CollectionStore {
                 }
               : incoming;
           const matches = matchedSearchIds(payload, options.searches);
-          if (suppressed.has(payload.sourceJobId) || !matches.length) {
+          if (suppressed.has(payload.sourceJobId) || (mustMatchFilter && !matches.length)) {
             if (old) {
               await clearJob(tx, options.source, payload.sourceJobId);
             }
